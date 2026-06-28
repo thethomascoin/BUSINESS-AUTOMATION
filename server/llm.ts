@@ -1,16 +1,7 @@
 import { KeywordMetric, CompetitorData, ScrapedLead, GeneratedSite } from "../src/types";
 
-// Supported free models on OpenRouter
-const FREE_MODELS = [
-  "meta-llama/llama-3.3-70b-instruct:free",
-  "meta-llama/llama-3.2-3b-instruct:free",
-  "google/gemma-4-31b-it:free",
-  "openrouter/free"
-];
-
 import {
   fetchRealSearchSnippets,
-  parseCompetitorsFromSearchContext,
   parseLeadsFromSearchContext,
   scrapeContactInfoFromUrl
 } from "../.agent/skills/web-scraper/scripts/scraper-engine";
@@ -27,171 +18,237 @@ function cleanAndParseJson(text: string): any {
   return JSON.parse(cleaned);
 }
 
-// Unified call to LLM with Failover (Local LLM -> OpenRouter -> Groq -> Gemini)
-async function callLlm(prompt: string, jsonMode = true): Promise<string> {
-  const errors: string[] = [];
+// ----------------------------------------------------------------
+// NVIDIA AI (primary provider when NVIDIA_API_KEY is set).
+// Uses the OpenAI-compatible /chat/completions protocol. The 70B
+// model supports json_object natively so no retry ladder is needed.
+// Falls through to local LLM when NVIDIA_API_KEY is not configured.
+// ----------------------------------------------------------------
 
-  // 0. Try Local LLM (Ollama or LM Studio OpenAI-compatible API)
+const NVIDIA_BASE_URL =
+  process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1";
+const NVIDIA_MODEL =
+  process.env.NVIDIA_MODEL || "meta/llama-3.3-70b-instruct";
+
+async function callNvidiaLlm(prompt: string, jsonMode: boolean): Promise<string> {
+  const apiKey = process.env.NVIDIA_API_KEY;
+  if (!apiKey) {
+    throw new Error("NVIDIA_API_KEY is set but empty — check your .env file.");
+  }
+
+  const targetUrl = `${NVIDIA_BASE_URL.replace(/\/$/, "")}/chat/completions`;
+  console.log(
+    `[LLM:NVIDIA] Calling ${targetUrl} (model=${NVIDIA_MODEL})`,
+  );
+
+  const start = Date.now();
+  const response = await fetch(targetUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: NVIDIA_MODEL,
+      messages: jsonMode
+        ? [
+            { role: "system", content: "You must return a valid json object." },
+            { role: "user", content: prompt },
+          ]
+        : [{ role: "user", content: prompt }],
+      response_format: jsonMode ? { type: "json_object" } : undefined,
+      temperature: 0.2,
+      top_p: 0.7,
+      max_tokens: 2048,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(
+      formatLlmError(
+        new Error(
+          `NVIDIA LLM HTTP ${response.status}: ${errorText.slice(0, 500)}`,
+        ),
+      ),
+    );
+  }
+
+  const data = await response.json();
+  const content = data.choices?.[0]?.message?.content;
+  if (content) {
+    console.log(
+      `[LLM:NVIDIA] ✓ succeeded in ${Date.now() - start}ms (${content.length} chars)`,
+    );
+    return content;
+  }
+
+  throw new Error(
+    formatLlmError(
+      new Error(
+        `NVIDIA LLM returned HTTP 200 but no message content: ${JSON.stringify(data).slice(0, 300)}`,
+      ),
+    ),
+  );
+}
+
+// Local LLM (Ollama, LM Studio, vLLM, llama.cpp — any server that speaks
+// the OpenAI /chat/completions protocol). Used as fallback when
+// NVIDIA_API_KEY is not configured. Bring your own model and point
+// LOCAL_LLM_URL at its endpoint.
+async function callLlm(prompt: string, jsonMode = true): Promise<string> {
+  // NVIDIA takes priority when configured; there is no fallback
+  // from NVIDIA → local because a configured key means the operator
+  // explicitly chose NVIDIA and wants errors visible.
+  if (process.env.NVIDIA_API_KEY) {
+    return callNvidiaLlm(prompt, jsonMode);
+  }
+
   const localUrl = process.env.LOCAL_LLM_URL;
-  if (localUrl && localUrl.trim() !== "") {
+  if (!localUrl || localUrl.trim() === "") {
+    throw new Error(
+      `Neither NVIDIA_API_KEY nor LOCAL_LLM_URL is set. Configure one in .env:\n` +
+        `  • NVIDIA:  NVIDIA_API_KEY=nvapi-... (cloud, recommended)\n` +
+        `  • Ollama:  LOCAL_LLM_URL=http://localhost:11434\n` +
+        `  • LM Studio: LOCAL_LLM_URL=http://localhost:1234/v1\n` +
+        `Then set LOCAL_LLM_MODEL to a model you have already pulled/loaded.`,
+    );
+  }
+
+  const model = process.env.LOCAL_LLM_MODEL || "llama3.1";
+  const targetUrl = localUrl.endsWith("/chat/completions")
+    ? localUrl
+    : `${localUrl.replace(/\/$/, "")}/chat/completions`;
+
+  console.log(`[LLM] Calling local LLM at: ${targetUrl} (model=${model})`);
+
+  // Some local LLM servers (newer Ollama, LM Studio, vLLM builds) have
+  // dropped support for `response_format: { type: "json_object" }` in
+  // favor of the newer `json_schema` variant. We try:
+  //   1. `json_object` (widest compatibility)
+  //   2. `json_schema` with a permissive schema (strict=false) for servers
+  //      that require the newer format
+  //   3. No response_format at all, with a strengthened system prompt
+  // Each step fires ONLY when the previous step returned HTTP 400 with
+  // "response_format.type" in the error body.
+  const systemMessages = jsonMode
+    ? [
+        { role: "system", content: "You must return a valid json object." },
+        { role: "user", content: prompt },
+      ]
+    : [{ role: "user", content: prompt }];
+
+  // Only jsonMode calls need the retry ladder; plain calls run once.
+  // LOCAL_LLM_RESPONSE_FORMAT pins a single strategy so you can skip the
+  // retry ladder entirely (e.g. set to "json_schema" if your server always
+  // rejects json_object). Valid: json_object, json_schema, no_response_format
+  // (or "none" as a shorthand for no_response_format).
+  const defaultStrategies = (["json_object", "json_schema", "no_response_format"] as const);
+  const rawPin = (process.env.LOCAL_LLM_RESPONSE_FORMAT || "").toLowerCase();
+  const pinned = rawPin === "none" ? "no_response_format" : rawPin;
+  const strategies: readonly string[] = jsonMode
+    ? (pinned && (defaultStrategies as readonly string[]).includes(pinned)
+        ? [pinned]
+        : defaultStrategies)
+    : (["plain"] as const);
+
+  for (const attemptDescr of strategies) {
+    const useJsonObject = attemptDescr === "json_object";
+    const useJsonSchema = attemptDescr === "json_schema";
+    const attemptStart = Date.now();
+    console.log(`[LLM] Attempt: ${attemptDescr}${useJsonObject || useJsonSchema ? '' : strategies.length > 1 ? ' (fallback)' : ''}`);
+    let response: Response;
     try {
-      const targetUrl = localUrl.endsWith("/chat/completions") ? localUrl : `${localUrl.replace(/\/$/, "")}/chat/completions`;
-      console.log(`[LLM] Attempting Local LLM call at: ${targetUrl}`);
-      const response = await fetch(targetUrl, {
+      response = await fetch(targetUrl, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: process.env.LOCAL_LLM_MODEL || "mistral",
-          messages: jsonMode ? [
-            { role: "system", content: "You must return a valid json object." },
-            { role: "user", content: prompt }
-          ] : [{ role: "user", content: prompt }],
-          response_format: jsonMode ? { type: "json_object" } : undefined,
-          temperature: 0.7
-        })
+          model,
+          messages: useJsonObject
+            ? systemMessages
+            : jsonMode
+              ? [
+                  {
+                    role: "system",
+                    content:
+                      "You must return ONLY a valid JSON object — no markdown fences, no " +
+                      "explanatory text, nothing but the raw JSON. Every response you give " +
+                      "must be parseable by JSON.parse().",
+                  },
+                  { role: "user", content: prompt },
+                ]
+              : [{ role: "user", content: prompt }],
+          response_format: useJsonObject
+            ? { type: "json_object" }
+            : useJsonSchema
+              ? {
+                  type: "json_schema",
+                  json_schema: {
+                    name: "response",
+                    strict: false,
+                    schema: { type: "object" },
+                  },
+                }
+              : undefined,
+          temperature: 0.7,
+        }),
       });
-
-      if (response.ok) {
-        const data = await response.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) return content;
-      } else {
-        const errorText = await response.text();
-        throw new Error(`Local LLM HTTP ${response.status}: ${errorText}`);
-      }
     } catch (err: any) {
-      console.warn(`[LLM] Local LLM failed:`, err.message || err);
-      errors.push(`Local LLM (${localUrl}): ${err.message || err}`);
+      throw new Error(formatLlmError(err));
     }
-  }
 
-  // 1. Try OpenRouter
-  const openRouterKey = process.env.OPENROUTER_API_KEY;
-  if (openRouterKey && openRouterKey !== "MY_OPENROUTER_API_KEY" && openRouterKey.trim() !== "") {
-    for (const model of FREE_MODELS) {
-      try {
-        console.log(`[LLM] Attempting OpenRouter call with model: ${model}`);
-        const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${openRouterKey}`,
-            "HTTP-Referer": "http://localhost:3000",
-            "X-Title": "Rank & Rent OS"
-          },
-          body: JSON.stringify({
-            model: model,
-            messages: [{ role: "user", content: prompt }],
-            response_format: jsonMode ? { type: "json_object" } : undefined,
-            temperature: 0.7
-          })
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          const content = data.choices?.[0]?.message?.content;
-          if (content) return content;
-        } else {
-          const errorText = await response.text();
-          throw new Error(`OpenRouter HTTP ${response.status}: ${errorText}`);
-        }
-      } catch (err: any) {
-        console.warn(`[LLM] OpenRouter failed (${model}):`, err.message || err);
-        errors.push(`OpenRouter (${model}): ${err.message || err}`);
+    if (response.ok) {
+      const data = await response.json();
+      const content = data.choices?.[0]?.message?.content;
+      if (content) {
+        console.log(
+          `[LLM] ✓ ${attemptDescr} succeeded in ${Date.now() - attemptStart}ms ` +
+          `(${content.length} chars)`,
+        );
+        return content;
       }
+      throw new Error(
+        formatLlmError(
+          new Error(
+            `Local LLM returned HTTP 200 but no message content: ${JSON.stringify(data).slice(0, 300)}`,
+          ),
+        ),
+      );
     }
+
+    // If the server rejected a structured output format, retry with the
+    // next strategy in the ladder. A 400 or 422 on json_object / json_schema
+    // almost always means the model/server doesn't support that feature,
+    // so we fall through to the next attempt.
+    const isStructuredOutputAttempt = useJsonObject || useJsonSchema;
+    const isRecoverableStatus =
+      response.status === 400 || response.status === 422;
+    if (isRecoverableStatus && isStructuredOutputAttempt) {
+      const errorText = await response.text();
+      console.log(
+        `[LLM] Server rejected ${attemptDescr} (HTTP ${response.status}) — retrying with next strategy.`,
+      );
+      continue;
+    }
+
+    // Non-recoverable error, or we're already on the last strategy. Fail.
+    const errorText = await response.text();
+    throw new Error(
+      formatLlmError(new Error(`Local LLM HTTP ${response.status}: ${errorText.slice(0, 500)}`)),
+    );
   }
 
-  // 2. Try Groq
-  const groqKey = process.env.GROQ_API_KEY;
-  if (groqKey && groqKey !== "MY_GROQ_API_KEY" && groqKey.trim() !== "") {
-    const groqModels = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
-    for (const model of groqModels) {
-      try {
-        console.log(`[LLM] Attempting Groq call with model: ${model}`);
-        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${groqKey}`
-          },
-          body: JSON.stringify({
-            model: model,
-            messages: jsonMode ? [
-              { role: "system", content: "You must return a valid json object." },
-              { role: "user", content: prompt }
-            ] : [{ role: "user", content: prompt }],
-            response_format: jsonMode ? { type: "json_object" } : undefined,
-            temperature: 0.7
-          })
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          const content = data.choices?.[0]?.message?.content;
-          if (content) return content;
-        } else {
-          const errorText = await response.text();
-          throw new Error(`Groq HTTP ${response.status}: ${errorText}`);
-        }
-      } catch (err: any) {
-        console.warn(`[LLM] Groq failed (${model}):`, err.message || err);
-        errors.push(`Groq (${model}): ${err.message || err}`);
-      }
-    }
-  }
-
-  // 3. Try Gemini (Google AI Studio)
-  const geminiKey = process.env.GEMINI_API_KEY;
-  // Make sure geminiKey exists, is not default placeholder, and is not the OpenRouter key mapped to it
-  if (geminiKey && geminiKey !== "MY_GEMINI_API_KEY" && geminiKey.trim() !== "" && !geminiKey.includes("sk-or-v1")) {
-    const geminiModels = ["gemini-2.5-flash", "gemini-1.5-flash"];
-    for (const model of geminiModels) {
-      try {
-        console.log(`[LLM] Attempting Gemini call with model: ${model}`);
-        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            contents: [{
-              parts: [{ text: prompt }]
-            }],
-            generationConfig: {
-              responseMimeType: jsonMode ? "application/json" : undefined,
-              temperature: 0.7
-            }
-          })
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          const content = data.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (content) return content;
-        } else {
-          const errorText = await response.text();
-          throw new Error(`Gemini HTTP ${response.status}: ${errorText}`);
-        }
-      } catch (err: any) {
-        console.warn(`[LLM] Gemini failed (${model}):`, err.message || err);
-        errors.push(`Gemini (${model}): ${err.message || err}`);
-      }
-    }
-  }
-
-  throw new Error(`All configured AI APIs failed to respond. Verification report:\n- ${errors.join("\n- ")}`);
+  // Should be unreachable; the loop always either returns or throws.
+  throw new Error(`Local LLM: exhausted retry attempts.`);
 }
 
 // Analyze market (keywords & competitors) grounded with real search data
 export async function analyzeMarket(niche: string, city: string) {
-  let searchContext = "";
-  try {
-    searchContext = await fetchRealSearchSnippets(`${niche} competitors in ${city}`);
+  const searchContext = await fetchRealSearchSnippets(`${niche} competitors in ${city}`);
 
-    const prompt = `You are performing local SEO research. Here are real-time search engine results for "${niche}" in "${city}":
+  const prompt = `You are performing local SEO research. Here are real-time search engine results for "${niche}" in "${city}":
 ---
 ${searchContext}
 ---
@@ -216,27 +273,8 @@ Format requirements:
 
 Return ONLY valid JSON that matches the schema above. Do not wrap in conversational markdown text.`;
 
-    const rawResponse = await callLlm(prompt, true);
-    return cleanAndParseJson(rawResponse);
-  } catch (err) {
-    console.error("Error in analyzeMarket, running fallback:", err);
-    
-    // Parse competitors directly from real search results snippets
-    const competitors = parseCompetitorsFromSearchContext(searchContext, niche, city);
-    
-    const keywords = [
-      { keyword: `${city} ${niche} repair`, searchVolume: 420, difficulty: 25, competition: "Medium" as const, cpc: 4.80 },
-      { keyword: `best ${niche} in ${city}`, searchVolume: 280, difficulty: 32, competition: "High" as const, cpc: 5.50 },
-      { keyword: `emergency ${niche} ${city}`, searchVolume: 150, difficulty: 18, competition: "Low" as const, cpc: 6.20 },
-      { keyword: `${niche} contractor near me`, searchVolume: 590, difficulty: 38, competition: "High" as const, cpc: 4.10 }
-    ];
-
-    return {
-      keywords,
-      competitors,
-      gmbScore: Math.floor(Math.random() * 20) + 45
-    };
-  }
+  const rawResponse = await callLlm(prompt, true);
+  return cleanAndParseJson(rawResponse);
 }
 
 export function cleanPhoneNumber(phone: string | null | undefined): string | null {
@@ -299,6 +337,7 @@ Return ONLY a valid JSON array of 5 objects matching these fields.`;
         const contact = await scrapeContactInfoFromUrl(lead.website);
         if (contact.phone) lead.phone = cleanPhoneNumber(contact.phone);
         if (contact.email) {
+          lead.email = contact.email;
           lead.notes = `[Verified Contact Info]\nEmail: ${contact.email}\nPhone: ${lead.phone || "Not found"}`;
         }
       }
@@ -317,8 +356,7 @@ Return ONLY a valid JSON array of 5 objects matching these fields.`;
 
 // Generate outreach pitch (Email + SMS)
 export async function generateOutreachPitch(lead: ScrapedLead) {
-  try {
-    const prompt = `You are Robert, a successful lead generation / Rank & Rent entrepreneur.
+  const prompt = `You are Robert, a successful lead generation / Rank & Rent entrepreneur.
 Generate a compelling, non-spammy, highly consultative outreach pitch to a local business owner.
 Business Name: "${lead.name}"
 Location: "${lead.city}"
@@ -336,21 +374,13 @@ You must output a JSON object containing:
 
 Return ONLY valid JSON.`;
 
-    const rawResponse = await callLlm(prompt, true);
-    return cleanAndParseJson(rawResponse);
-  } catch (err) {
-    console.error("Error in generateOutreachPitch, running fallback:", err);
-    return {
-      emailContent: `Hi ${lead.name} team,\n\nI noticed you don't have an active website for your ${lead.niche} services in ${lead.city}. I've actually pre-built a high-ranking lead generation site that is already attracting local customers. I'd love to forward you some phone calls completely free for 7 days just to prove it works.\n\nPlease reply directly to this email at halvsiebobbproductions@gmail.com if you're interested!\n\nBest,\nRobert`,
-      smsContent: `Hey! I'm Robert. I set up a local lead line for ${lead.niche} in ${lead.city} and have a couple of customers looking for service right now. Want me to forward these calls to you for free this week?`
-    };
-  }
+  const rawResponse = await callLlm(prompt, true);
+  return cleanAndParseJson(rawResponse);
 }
 
 // Generate trial offer email after site deployment
 export async function generateTrialOfferEmail(lead: ScrapedLead, siteUrl: string, niche: string, city: string) {
-  try {
-    const prompt = `You are Robert, a professional lead generation entrepreneur who builds high-ranking local service websites.
+  const prompt = `You are Robert, a professional lead generation entrepreneur who builds high-ranking local service websites.
 You have just built and deployed a beautiful, SEO-optimized website for a local ${niche} business in ${city}.
 
 The live website URL is: ${siteUrl}
@@ -376,22 +406,14 @@ You must output a JSON object containing:
 
 Return ONLY valid JSON.`;
 
-    const rawResponse = await callLlm(prompt, true);
-    return cleanAndParseJson(rawResponse);
-  } catch (err) {
-    console.error("Error in generateTrialOfferEmail, running fallback:", err);
-    return {
-      subject: `We built a free website for ${lead.name} — 1 week trial, no strings attached`,
-      emailContent: `Hi ${lead.name} team,\n\nI'm Robert, and I specialize in building lead-generating websites for local ${niche} businesses.\n\nI noticed your business in ${city} and took the initiative to build a fully SEO-optimized, professional website designed to drive real customer calls directly to you.\n\nThe website is already live here: ${siteUrl}\n\nHere's what I'd like to offer:\n\n✅ A completely FREE one-week trial — real leads, real calls, zero cost\n✅ If you don't see results after the week, I'll take the site down. No questions asked, no obligation.\n✅ If you DO see results and want to keep the leads flowing, just reply to this email and we can discuss a monthly fee that works for your budget.\n\nI'm very flexible on pricing and happy to work with you on whatever you need.\n\nThis is a zero-risk opportunity to get more customers without spending a dime upfront. The website is already ranking and ready to go.\n\nPlease reply directly to halvsiebobbproductions@gmail.com and I'll get back to you right away.\n\nLooking forward to helping your business grow!\n\nBest,\nRobert\nhalvsiebobbproductions@gmail.com`
-    };
-  }
+  const rawResponse = await callLlm(prompt, true);
+  return cleanAndParseJson(rawResponse);
 }
 
 // Generate landing page details (HTML/Tailwind)
 export async function generateLandingPage(niche: string, city: string, phone: string, whisper: string): Promise<GeneratedSite> {
   const targetId = `site-target-${Date.now()}`;
-  try {
-    const prompt = `You are an elite web designer and Rank & Rent SEO copywriter.
+  const prompt = `You are an elite web designer and Rank & Rent SEO copywriter.
 Generate a highly converting, fully responsive local landing page for "${niche}" in "${city}".
 The landing page will have a prominent phone number tracking line: "${phone}".
 We will route calls through this tracking line.
@@ -407,178 +429,181 @@ You must output a JSON object containing:
 
 Return ONLY a valid JSON object matching these fields.`;
 
-    const rawResponse = await callLlm(prompt, true);
-    const data = cleanAndParseJson(rawResponse);
+  const rawResponse = await callLlm(prompt, true);
+  const data = cleanAndParseJson(rawResponse);
 
-    return {
-      id: `site-${Date.now()}`,
-      targetId,
-      niche,
-      city,
-      domainName: `${city.toLowerCase().replace(/\s+/g, '')}${niche.toLowerCase().replace(/\s+/g, '')}.com`,
-      siteTitle: data.siteTitle,
-      metaDescription: data.metaDescription,
-      templateId: "modern-business",
-      primaryColor: data.primaryColor || "#2563eb",
-      heroHeadline: data.heroHeadline,
-      heroSubheadline: data.heroSubheadline,
-      services: data.services || [],
-      htmlCode: data.htmlCode,
-      createdAt: new Date().toISOString()
-    };
-  } catch (err) {
-    console.error("Error in generateLandingPage, running fallback:", err);
-    // Return high-quality fallback landing page HTML
-    const fallbackTitle = `Affordable ${niche} in ${city} | Certified Local Professionals`;
-    const fallbackMeta = `Need trusted ${niche} services in ${city}? Get fast, free estimate quotes and exceptional local services. Call ${phone} today!`;
-    const fallbackHeadline = `Top-Rated ${niche} Services in ${city}`;
-    const fallbackSub = `Get a Fast Free Quote & 100% Satisfaction Guarantee. Call Now!`;
-    const services = ["Emergency Repairs", "Premium Quality Service", "Free Inspections & Consultations"];
-    const fallbackHtml = `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${fallbackTitle}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-slate-50 text-slate-800 font-sans">
-    <header class="bg-white border-b border-slate-100 sticky top-0 z-50">
-        <div class="max-w-7xl mx-auto px-4 py-4 flex flex-col sm:flex-row justify-between items-center gap-4">
-            <div class="flex items-center gap-2">
-                <span class="text-2xl font-black tracking-tight text-blue-600">${city} ${niche}</span>
-            </div>
-            <a href="tel:${phone}" class="bg-blue-600 hover:bg-blue-700 text-white font-bold px-6 py-3 rounded-full flex items-center gap-2 transition duration-200 shadow-md">
-                <span>📞 Call Now: ${phone}</span>
-            </a>
-        </div>
-    </header>
-
-    <section class="relative bg-slate-900 text-white overflow-hidden py-24 px-4 text-center">
-        <div class="absolute inset-0 bg-gradient-to-r from-blue-950 to-slate-950 opacity-90"></div>
-        <div class="relative max-w-4xl mx-auto">
-            <span class="text-blue-400 font-bold tracking-wider uppercase text-sm block mb-4">Professional & Reliable</span>
-            <h1 class="text-4xl sm:text-5xl font-extrabold tracking-tight leading-tight mb-6">${fallbackHeadline}</h1>
-            <p class="text-lg sm:text-xl text-slate-300 max-w-2xl mx-auto mb-10">${fallbackSub}</p>
-            <div class="flex flex-col sm:flex-row justify-center items-center gap-4">
-                <a href="tel:${phone}" class="w-full sm:w-auto bg-blue-500 hover:bg-blue-600 text-white font-black text-xl px-10 py-5 rounded-xl shadow-lg transition duration-200">
-                    Call ${phone}
-                </a>
-                <a href="#quote" class="w-full sm:w-auto bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium px-8 py-5 rounded-xl border border-slate-700 transition duration-200">
-                    Get Free Quote
-                </a>
-            </div>
-        </div>
-    </section>
-
-    <section class="py-20 px-4 max-w-7xl mx-auto">
-        <div class="text-center mb-16">
-            <h2 class="text-3xl font-bold tracking-tight text-slate-900">Our Premium Services</h2>
-            <div class="w-16 h-1 bg-blue-600 mx-auto mt-4 rounded"></div>
-        </div>
-        <div class="grid md:grid-cols-3 gap-8">
-            <div class="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition">
-                <div class="text-blue-600 text-3xl mb-4">🔧</div>
-                <h3 class="text-xl font-bold mb-3">Residential Repairs</h3>
-                <p class="text-slate-600">Complete solutions tailored for your home. Done right the first time by verified local experts.</p>
-            </div>
-            <div class="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition">
-                <div class="text-blue-600 text-3xl mb-4">🏢</div>
-                <h3 class="text-xl font-bold mb-3">Commercial Contracting</h3>
-                <p class="text-slate-600">Reliable scheduling and robust commercial support for business owners in our local communities.</p>
-            </div>
-            <div class="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition">
-                <div class="text-blue-600 text-3xl mb-4">⚡</div>
-                <h3 class="text-xl font-bold mb-3">Emergency Support</h3>
-                <p class="text-slate-600">24/7 dispatched calls ready to solve your issues immediately. Fast arrival and honest pricing.</p>
-            </div>
-        </div>
-    </section>
-
-    <section id="quote" class="bg-slate-100 py-20 px-4">
-        <div class="max-w-4xl mx-auto bg-white rounded-3xl shadow-xl overflow-hidden grid md:grid-cols-2">
-            <div class="bg-blue-600 text-white p-12 flex flex-col justify-between">
-                <div>
-                    <h2 class="text-3xl font-extrabold mb-6">Request A Free Quote</h2>
-                    <p class="text-blue-100 mb-8">Let us know what you need, and a local technician will contact you shortly with an estimate.</p>
-                </div>
-                <div>
-                    <p class="font-bold">Need Immediate Help?</p>
-                    <a href="tel:${phone}" class="text-2xl font-black hover:underline">${phone}</a>
-                </div>
-            </div>
-            <form class="p-12 space-y-6" onsubmit="event.preventDefault(); alert('Thank you! Your request has been submitted successfully.');">
-                <div>
-                    <label class="block text-sm font-bold text-slate-700 mb-2">Full Name</label>
-                    <input type="text" required class="w-full border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-600">
-                </div>
-                <div>
-                    <label class="block text-sm font-bold text-slate-700 mb-2">Phone Number</label>
-                    <input type="tel" required class="w-full border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-600">
-                </div>
-                <div>
-                    <label class="block text-sm font-bold text-slate-700 mb-2">Service Needed</label>
-                    <textarea rows="3" required class="w-full border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-600" placeholder="Describe your project..."></textarea>
-                </div>
-                <button type="submit" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 rounded-xl transition duration-200 shadow-md">
-                    Send Request
-                </button>
-            </form>
-        </div>
-    </section>
-
-    <footer class="bg-slate-900 text-slate-400 py-12 px-4 text-center border-t border-slate-800">
-        <p>&copy; ${new Date().getFullYear()} ${city} ${niche} Pro Leads. All rights reserved.</p>
-        <p class="text-xs mt-2 text-slate-600">This lead generation site connects local customers with fully certified local service partners. Calls are forwarded to local licensed contractors.</p>
-    </footer>
-</body>
-</html>`;
-
-    return {
-      id: `site-${Date.now()}`,
-      targetId,
-      niche,
-      city,
-      domainName: `${city.toLowerCase().replace(/\s+/g, '')}${niche.toLowerCase().replace(/\s+/g, '')}.com`,
-      siteTitle: fallbackTitle,
-      metaDescription: fallbackMeta,
-      templateId: "modern-business",
-      primaryColor: "#2563eb",
-      heroHeadline: fallbackHeadline,
-      heroSubheadline: fallbackSub,
-      services,
-      htmlCode: fallbackHtml,
-      createdAt: new Date().toISOString()
-    };
-  }
+  return {
+    id: `site-${Date.now()}`,
+    targetId,
+    niche,
+    city,
+    domainName: `${city.toLowerCase().replace(/\s+/g, '')}${niche.toLowerCase().replace(/\s+/g, '')}.com`,
+    siteTitle: data.siteTitle,
+    metaDescription: data.metaDescription,
+    templateId: "modern-business",
+    primaryColor: data.primaryColor || "#2563eb",
+    heroHeadline: data.heroHeadline,
+    heroSubheadline: data.heroSubheadline,
+    services: data.services || [],
+    htmlCode: data.htmlCode,
+    createdAt: new Date().toISOString()
+  };
 }
 
-// Error formatting helper
+// Error formatting helper — translates raw fetch / HTTP / model errors into
+// actionable setup instructions for the local LLM (Ollama / LM Studio /
+// vLLM / llama.cpp server / etc.).
 export function formatLlmError(err: any): string {
   if (!err) return "An unknown error occurred.";
-  const msg = err.message || String(err);
+  const rawMsg = err.message || String(err);
+  const lower = rawMsg.toLowerCase();
+  const localUrl = process.env.LOCAL_LLM_URL || "http://localhost:11434";
+  const model = process.env.LOCAL_LLM_MODEL || "llama3.1";
 
-  try {
-    const errorMatch = msg.match(/\{.*\}/s);
-    if (errorMatch) {
-      const parsed = JSON.parse(errorMatch[0]);
-      if (parsed.error && parsed.error.message) {
-        return parsed.error.message;
+  // NVIDIA-specific errors (when NVIDIA_API_KEY is configured)
+  if (process.env.NVIDIA_API_KEY && (lower.includes("nvidia") || lower.includes("nvapi"))) {
+    const httpMatch = rawMsg.match(/HTTP\s+(\d{3})/i);
+    if (httpMatch) {
+      const status = httpMatch[1];
+      if (status === "401" || status === "403") {
+        return (
+          `NVIDIA LLM returned HTTP ${status} (unauthorized).\n` +
+          `Check that NVIDIA_API_KEY in your .env is valid and not expired.\n` +
+          `Get a fresh key at https://build.nvidia.com.`
+        );
       }
+      if (status === "429") {
+        return (
+          `NVIDIA LLM returned HTTP 429 (rate limited).\n` +
+          `You've exceeded your NVIDIA API quota. Wait a few minutes or upgrade your plan.`
+        );
+      }
+      if (status.startsWith("5")) {
+        return (
+          `NVIDIA LLM returned HTTP ${status} (server error).\n` +
+          `NVIDIA's API may be experiencing an outage. Check status at https://status.nvidia.com.`
+        );
+      }
+      return `NVIDIA LLM returned HTTP ${status}: ${rawMsg.slice(0, 300)}`;
     }
-  } catch (e) {
-    // Ignore JSON parsing errors
+    // Connection-level failures to NVIDIA
+    if (
+      lower.includes("econnrefused") ||
+      lower.includes("enotfound") ||
+      lower.includes("failed to fetch") ||
+      lower.includes("fetch failed")
+    ) {
+      return (
+        `Could not reach NVIDIA API at ${NVIDIA_BASE_URL}.\n` +
+        `Check your internet connection and that the NVIDIA API is not blocked by a firewall.`
+      );
+    }
+    // Timeout
+    if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("etimedout")) {
+      return (
+        `NVIDIA LLM request timed out. The 70B model may be under heavy load.\n` +
+        `Try again in a few seconds, or switch to a local LLM by removing NVIDIA_API_KEY.`
+      );
+    }
+    return `NVIDIA LLM error: ${rawMsg.slice(0, 500)}`;
   }
 
-  if (msg.includes("429") || msg.toLowerCase().includes("quota") || msg.toLowerCase().includes("rate limit")) {
-    return `OpenRouter API Quota/Rate Limit (429). Please verify your OpenRouter API Key in the secrets or check your OpenRouter dashboard.`;
-  }
-  if (msg.includes("401") || msg.toLowerCase().includes("unauthorized") || msg.toLowerCase().includes("invalid api key")) {
-    return `OpenRouter Authentication Error (401). Please check that your OpenRouter API Key is correctly configured.`;
+  // Connection-level failures (server not running, wrong port, DNS, firewall).
+  if (
+    lower.includes("econnrefused") ||
+    lower.includes("enotfound") ||
+    lower.includes("eai_again") ||
+    lower.includes("ehostunreach") ||
+    lower.includes("enetunreach") ||
+    lower.includes("connection refused") ||
+    lower.includes("failed to fetch") ||
+    lower.includes("fetch failed") ||
+    lower.includes("network request failed") ||
+    lower.includes("getaddrinfo")
+  ) {
+    return (
+      `Could not reach the local LLM at ${localUrl}.\n` +
+      `Make sure your local LLM server is running:\n` +
+      `  • Ollama:    run \`ollama serve\` (default URL: http://localhost:11434)\n` +
+      `  • LM Studio: enable the local server in the Developer tab (default URL: http://localhost:1234/v1)\n` +
+      `Then set LOCAL_LLM_URL in your .env to match.`
+    );
   }
 
-  return msg;
+  // Model not installed / wrong name.
+  if (
+    (lower.includes("model") &&
+      (lower.includes("not found") ||
+        lower.includes("does not exist") ||
+        lower.includes("unknown model") ||
+        lower.includes("no such model"))) ||
+    (lower.includes("404") && lower.includes("model"))
+  ) {
+    return (
+      `Local LLM could not find model "${model}".\n` +
+      `Pull it first (Ollama: \`ollama pull ${model}\`, LM Studio: download from the Discover tab), ` +
+      `or set LOCAL_LLM_MODEL in your .env to a model that is already installed.`
+    );
+  }
+
+  // Timeout / abort — usually a slow model or a huge prompt.
+  if (
+    lower.includes("timeout") ||
+    lower.includes("timed out") ||
+    lower.includes("aborted") ||
+    lower.includes("abort") ||
+    lower.includes("etimedout")
+  ) {
+    return (
+      `Local LLM request timed out. The model may still be loading, or the prompt is too large.\n` +
+      `Try a smaller/faster model (e.g. \`ollama pull llama3.2:3b\`), or shorten the prompt.`
+    );
+  }
+
+  // HTTP status from the local server.
+  const httpMatch = rawMsg.match(/HTTP\s+(\d{3})/i);
+  if (httpMatch) {
+    const status = httpMatch[1];
+    if (status === "404") {
+      return (
+        `Local LLM returned HTTP 404. Check that LOCAL_LLM_URL points to a valid ` +
+        `\`/chat/completions\` endpoint and that the model in LOCAL_LLM_MODEL is installed.`
+      );
+    }
+    if (status === "401" || status === "403") {
+      return (
+        `Local LLM returned HTTP ${status}. The local server requires authentication — ` +
+        `either disable auth in the local LLM settings, or include the API key in the URL ` +
+        `(e.g. \`http://localhost:1234/v1\` with an \`Authorization: Bearer ...\` header).`
+      );
+    }
+    if (status === "422") {
+      return (
+        `Local LLM returned HTTP 422 (Unprocessable Entity). This usually means the prompt ` +
+        `or the \`response_format: json_object\` flag is not supported by the model. ` +
+        `Try a model that supports JSON mode (e.g. llama3.1, qwen2.5, mistral).`
+      );
+    }
+    if (status.startsWith("5")) {
+      return (
+        `Local LLM returned HTTP ${status} (server error). The model may have crashed; ` +
+        `try a different model, or restart the local LLM server.`
+      );
+    }
+    return `Local LLM returned HTTP ${status}: ${rawMsg.slice(0, 200)}`;
+  }
+
+  // 200 OK but no content — usually a JSON-mode-incompatible model.
+  if (lower.includes("no message content")) {
+    return (
+      `Local LLM returned a response with no message content.\n` +
+      `This often happens when the model does not support \`response_format: json_object\`. ` +
+      `Use a model that supports JSON mode (e.g. llama3.1, qwen2.5, mistral) or a recent Ollama version.`
+    );
+  }
+
+  // Generic fallback — show the raw message so the operator can diagnose.
+  return `Local LLM error: ${rawMsg.slice(0, 500)}`;
 }
 
-// Alias for compatibility
-export const formatGeminiError = formatLlmError;
+

@@ -60,7 +60,7 @@ const AUTO_SUBSCRIBE_DAYS_UNTIL_DUE = safeInt(
 );
 
 export interface AutoSubscriptionResult {
-  mode: 'live' | 'mock';
+  mode: 'live';
   prospectId: string;
   siteId?: string;
   targetId?: string;
@@ -133,59 +133,37 @@ export async function createAutoSubscription(
       }
     | null,
 ): Promise<AutoSubscriptionResult> {
+  // Note: `mode` on the result is now always 'live' — the app no longer
+  // supports a mock Stripe mode. The interface is kept as a single-member
+  // union so call sites that pattern-match on `result.mode === 'live'`
+  // keep compiling while the dead 'mock' arm is removed from src/types.ts.
   if (prospect.stripeSubscriptionId) {
-    if (prospect.stripeSubscriptionId.startsWith('mock_')) {
-      console.log(
-        `[Stripe] Clearing mock subscription id from previous demo run for prospect ${prospect.id}`,
-      );
-      prospect.stripeSubscriptionId = undefined as any;
-    } else {
-      return {
-        mode: prospect.subscriptionMode === 'mock' ? 'mock' : 'live',
-        prospectId: prospect.id,
-        siteId: site?.id,
-        targetId: prospect.targetId,
-        customerId: prospect.stripeCustomerId || 'cus_unknown',
-        subscriptionId: prospect.stripeSubscriptionId,
-        invoiceId: prospect.stripeInvoiceId || 'in_unknown',
-        invoiceNumber: prospect.stripeInvoiceNumber,
-        invoiceUrl: prospect.stripeInvoiceUrl || '',
-        invoiceStatus: 'already_active',
-        amountDue: prospect.subscriptionAmount || AUTO_SUBSCRIBE_AMOUNT_CENTS,
-        currency: prospect.subscriptionCurrency || AUTO_SUBSCRIBE_CURRENCY,
-        dueDate: prospect.subscriptionNextDueDate || new Date().toISOString(),
-        customerEmail: prospect.email || OPERATOR_EMAIL,
-        operatorNotifiedEmail: OPERATOR_EMAIL,
-        alreadyHadSubscription: true,
-      };
-    }
-  }
-
-  if (!STRIPE_LIVE_CONFIGURED) {
-    const now = Date.now();
-    const customerId = `cus_mock_${now}`;
-    const subscriptionId = `sub_mock_${now}`;
-    const invoiceId = `in_mock_${now}`;
-    const dueDate = new Date(
-      now + AUTO_SUBSCRIBE_DAYS_UNTIL_DUE * 86400_000,
-    ).toISOString();
     return {
-      mode: 'mock',
+      mode: 'live',
       prospectId: prospect.id,
       siteId: site?.id,
       targetId: prospect.targetId,
-      customerId,
-      subscriptionId,
-      invoiceId,
-      invoiceNumber: `MOCK-${now.toString().slice(-6)}`,
-      invoiceUrl: `${process.env.APP_URL || 'http://localhost:3000'}/?mock_invoice=${invoiceId}`,
-      invoiceStatus: 'draft',
-      amountDue: AUTO_SUBSCRIBE_AMOUNT_CENTS,
-      currency: AUTO_SUBSCRIBE_CURRENCY,
-      dueDate,
+      customerId: prospect.stripeCustomerId || 'cus_unknown',
+      subscriptionId: prospect.stripeSubscriptionId,
+      invoiceId: prospect.stripeInvoiceId || 'in_unknown',
+      invoiceNumber: prospect.stripeInvoiceNumber,
+      invoiceUrl: prospect.stripeInvoiceUrl || '',
+      invoiceStatus: 'already_active',
+      amountDue: prospect.subscriptionAmount || AUTO_SUBSCRIBE_AMOUNT_CENTS,
+      currency: prospect.subscriptionCurrency || AUTO_SUBSCRIBE_CURRENCY,
+      dueDate: prospect.subscriptionNextDueDate || new Date().toISOString(),
       customerEmail: prospect.email || OPERATOR_EMAIL,
       operatorNotifiedEmail: OPERATOR_EMAIL,
+      alreadyHadSubscription: true,
     };
+  }
+
+  if (!STRIPE_LIVE_CONFIGURED) {
+    throw new Error(
+      'STRIPE_SECRET_KEY is not configured (or still set to the mock placeholder). ' +
+        'Set a real Stripe test/live key in your .env to enable auto-subscription. ' +
+        'See https://dashboard.stripe.com/apikeys to create one.',
+    );
   }
 
   const customer = await findOrCreateStripeCustomer(prospect);

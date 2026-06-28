@@ -60,9 +60,45 @@ Each cycle is hard-capped at `AUTOPILOT_CYCLE_TIMEOUT_MS` (default 50s) so a stu
 
 The UI mirrors the server's state via `GET /api/autopilot/status` (polled every 5s) and triggers manual cycles via `POST /api/autopilot/run`.
 
-## Deploying to Vercel
+## Deploying to Railway (recommended, free)
 
-> **Requirements:** Vercel account, Upstash Redis account, one of the AI API keys (OpenRouter / Groq / Gemini).
+Railway is the **best free host** for this project because it runs a **persistent process** — the `setInterval`-based autopilot loop works natively (no cron needed). You also get persistent volume storage for the JSON database.
+
+> **Requirements:** Railway account (free $5/mo credits). No extra services needed.
+
+### 1. Push the repo to GitHub
+
+### 2. Create the Railway project
+
+1. Go to [railway.com](https://railway.com) → **New Project → Deploy from GitHub repo**
+2. Railway auto-detects Node.js. Set the build command to `npm run build` and start command to `npm start`.
+3. Add a **Volume** at `/app/data` (1GB is plenty — the JSON DB is ~500KB) so your database persists across restarts.
+
+### 3. Add environment variables
+
+In **Variables**, add:
+
+```
+NVIDIA_API_KEY             = nvapi-...
+STRIPE_SECRET_KEY          = sk_live_...   (or sk_test_... for testing)
+STRIPE_WEBHOOK_SECRET      = whsec_...
+APP_URL                    = https://your-app.railway.app
+OPERATOR_EMAIL             = halvsiebobbproductions@gmail.com
+CALLRAIL_API_KEY           = ...            (optional)
+VERCEL_API_KEY             = ...            (optional — for deploying tenant sites)
+```
+
+No database config needed — the default JSON file backend (`data/db.json`) works on Railway's persistent volume. No `DB_TYPE`, no Upstash, no cron secret.
+
+### 4. Add Stripe + CallRail webhooks
+
+Same as Vercel — point webhook URLs at `https://your-app.railway.app/api/webhooks/stripe` and `/api/webhooks/callrail`.
+
+## Deploying to Vercel (serverless, requires Pro plan)
+
+Vercel is **serverless** — background timers don't survive between requests. The autopilot must be driven by `POST /api/cron/autopilot` via Vercel Cron (Pro) or an external cron service. The filesystem is read-only, so you need Upstash Redis for the database.
+
+> **Requirements:** Vercel Pro account, Upstash Redis account, external cron service (or Vercel Cron on Pro).
 
 ### 1. Push the repo to GitHub
 
@@ -83,17 +119,19 @@ In **Settings → Environment Variables**, add (for Production, Preview, and Dev
 ```
 UPSTASH_REDIS_REST_URL     = https://....upstash.io
 UPSTASH_REDIS_REST_TOKEN   = AX...
-STRIPE_SECRET_KEY         = sk_live_...   (or sk_test_... for testing)
-STRIPE_WEBHOOK_SECRET     = whsec_...
-APP_URL                   = https://your-app.vercel.app
-OPERATOR_EMAIL            = halvsiebobbproductions@gmail.com
-OPENROUTER_API_KEY        = sk-or-v1-...   (and/or GROQ_API_KEY, GEMINI_API_KEY)
-CALLRAIL_API_KEY          = ...            (optional)
-VERCEL_API_KEY            = ...            (optional — for deploying tenant sites)
-CRON_SECRET               = <random 32+ chars>
+STRIPE_SECRET_KEY          = sk_live_...   (or sk_test_... for testing)
+STRIPE_WEBHOOK_SECRET      = whsec_...
+APP_URL                    = https://your-app.vercel.app
+OPERATOR_EMAIL             = halvsiebobbproductions@gmail.com
+NVIDIA_API_KEY             = nvapi-...
+CALLRAIL_API_KEY           = ...            (optional)
+VERCEL_API_KEY             = ...            (optional — for deploying tenant sites)
+CRON_SECRET                = <random 32+ chars>
 ```
 
 `DB_TYPE` is auto-selected based on whether the Upstash vars are set, so you can leave it blank.
+
+> **⚠️ Vercel Hobby limitation:** Function max duration is 10s (Pro: 60s). Set `AUTOPILOT_CYCLE_TIMEOUT_MS=9000` to stay under the limit. For the autopilot cron, Hobby allows only daily minimum frequency — use [cron-job.org](https://cron-job.org) (free) to ping `POST /api/cron/autopilot` every minute instead.
 
 ### 4. Add a Stripe webhook
 
@@ -164,18 +202,53 @@ If the dashboard says "Stripe did NOT email the invoice", the operator notificat
                                          └──────────────┘
 ```
 
+## Local LLM setup (fallback)
+
+When `NVIDIA_API_KEY` is NOT set, the app falls back to a local LLM. Bring your own model via any server that speaks the OpenAI `/chat/completions` protocol (Ollama, LM Studio, vLLM, llama.cpp server, text-generation-webui, etc.).
+
+**Ollama (recommended, easiest)**
+
+```bash
+# 1. Install: https://ollama.com/download
+# 2. Pull a model that supports JSON output mode
+ollama pull llama3.1
+# 3. Start the server (it runs on http://localhost:11434 by default)
+ollama serve
+# 4. Set in your .env
+LOCAL_LLM_URL=http://localhost:11434
+LOCAL_LLM_MODEL=llama3.1
+```
+
+**LM Studio**
+
+1. Download from https://lmstudio.ai and open it.
+2. In the **Search** tab, download any model that supports JSON mode (e.g. `llama-3.1`).
+3. In the **Developer** tab, start the local server (default port `1234`).
+4. Set in your .env:
+
+```
+LOCAL_LLM_URL=http://localhost:1234/v1
+LOCAL_LLM_MODEL=llama-3.1
+```
+
+The model **must** support JSON output mode (`response_format: json_object`).
+Recommended: `llama3.1`, `llama3.2`, `qwen2.5`, `mistral`. Smaller variants
+(3B / 8B) work fine for the JSON-shaped prompts in this app and respond
+faster.
+
 ## Environment variables
 
 See `.env.example` for the full list. The most important ones:
 
 | Var | Required for | Notes |
 |-----|--------------|-------|
+| `NVIDIA_API_KEY` | All AI features (primary) | Get free credits at build.nvidia.com |
+| `NVIDIA_MODEL` | AI features (optional) | Default: `meta/llama-3.3-70b-instruct` |
+| `LOCAL_LLM_URL` | AI fallback (no NVIDIA key) | OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, …) |
+| `LOCAL_LLM_MODEL` | AI fallback | A model already loaded by your local server |
 | `UPSTASH_REDIS_REST_URL` | Vercel deploys | Free tier at upstash.com |
 | `STRIPE_SECRET_KEY` | Live billing | `sk_test_...` or `sk_live_...` |
 | `STRIPE_WEBHOOK_SECRET` | Webhook signature verification | `whsec_...` from Stripe dashboard |
-| `OPENROUTER_API_KEY` | AI features | Free tier at openrouter.ai |
-| `GROQ_API_KEY` | Backup AI | Free tier at console.groq.com |
-| `GEMINI_API_KEY` | Backup AI | Free tier at aistudio.google.com |
 | `CALLRAIL_API_KEY` | Real phone numbers | callrail.com |
 | `VERCEL_API_KEY` | Deploy tenant sites | Optional, for landing page auto-deploy |
 | `CRON_SECRET` | Cron auth | Random 32+ char string |

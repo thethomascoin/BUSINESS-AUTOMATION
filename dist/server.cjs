@@ -36,7 +36,6 @@ var import_express = __toESM(require("express"), 1);
 var import_path2 = __toESM(require("path"), 1);
 var import_vite = require("vite");
 var import_dotenv2 = __toESM(require("dotenv"), 1);
-var import_crypto = __toESM(require("crypto"), 1);
 
 // server/db/index.ts
 var import_fs = __toESM(require("fs"), 1);
@@ -186,12 +185,31 @@ function getBackend() {
   _initialized = true;
   return _backend;
 }
+var _mutateQueue = Promise.resolve();
 async function mutate(fn) {
-  const backend = getBackend();
-  const current = await backend.read();
-  const result = await fn(current);
-  await backend.write(current);
-  return result;
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  const prev = _mutateQueue;
+  _mutateQueue = _mutateQueue.then(async () => {
+    const backend = getBackend();
+    const current = await backend.read();
+    const result = await fn(current);
+    await backend.write(current);
+    return result;
+  }).then(
+    (result) => {
+      resolve(result);
+    },
+    (err) => {
+      reject(err);
+    }
+  );
+  await prev;
+  return promise;
 }
 async function getTargets() {
   return (await getBackend().read()).targets;
@@ -414,32 +432,12 @@ async function scrapeContactInfoFromUrl(url) {
     return { phone: null, email: null };
   }
 }
-function parseCompetitorsFromSearchContext(searchContext, niche, city) {
-  console.log(`[SEO Fallback] Parsing competitors directly from search HTML snippets (LLM bypassed or failed)...`);
-  const domains = [];
-  const urlRegex = /https?:\/\/([^\s\/\)]+)/gi;
-  let match;
-  while ((match = urlRegex.exec(searchContext)) !== null) {
-    const domain = match[1].replace("www.", "").toLowerCase().trim();
-    if (domain && !domain.includes("duckduckgo.com") && !domains.includes(domain)) {
-      domains.push(domain);
-    }
+function strHash(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) {
+    h = (h << 5) - h + s.charCodeAt(i) | 0;
   }
-  const competitors = [];
-  const list = domains.length >= 3 ? domains : [
-    `${city.toLowerCase().replace(/\s+/g, "")}${niche.toLowerCase().replace(/\s+/g, "")}pros.com`,
-    `elite${niche.toLowerCase().replace(/\s+/g, "")}of${city.toLowerCase().replace(/\s+/g, "")}.com`,
-    `local${niche.toLowerCase().replace(/\s+/g, "")}services.com`
-  ];
-  for (let i = 0; i < Math.min(3, list.length); i++) {
-    competitors.push({
-      domain: list[i],
-      rank: i + 1,
-      estimatedTraffic: Math.floor(Math.random() * 600) + 400 - i * 100,
-      backlinksCount: Math.floor(Math.random() * 100) + 50 - i * 15
-    });
-  }
-  return competitors;
+  return Math.abs(h);
 }
 async function parseLeadsFromSearchContext(searchContext, targetId, niche, city) {
   console.log(`[Scraper Fallback] Parsing leads directly from search HTML snippets (LLM bypassed or failed)...`);
@@ -490,7 +488,7 @@ async function parseLeadsFromSearchContext(searchContext, targetId, niche, city)
     if (!name || genericTitles.includes(name.toLowerCase())) {
       name = `${city} ${niche} Co.`;
     }
-    const address = `${Math.floor(Math.random() * 900) + 100} Main St, ${city}`;
+    const address = deterministicAddress(name, city);
     leads.push({
       id: `lead-${targetId}-${leads.length}-${Date.now()}`,
       targetId,
@@ -500,8 +498,8 @@ async function parseLeadsFromSearchContext(searchContext, targetId, niche, city)
       website: website || null,
       phone,
       // Nullable
-      rating: parseFloat((Math.random() * 0.8 + 4.1).toFixed(1)),
-      reviewCount: Math.floor(Math.random() * 80) + 12,
+      rating: deterministicRating(name),
+      reviewCount: deterministicReviewCount(name),
       address,
       gmbStatus: website ? "Claimed" : "Unclaimed",
       pitchStatus: "Scraped",
@@ -584,14 +582,31 @@ Phone: ${lead.phone || "Not found"}`;
   }
   return leads.slice(0, 5);
 }
+function deterministicRating(name) {
+  return parseFloat((4 + strHash(name) % 90 / 100).toFixed(1));
+}
+function deterministicReviewCount(name) {
+  return 5 + strHash(`${name}|rv`) % 200;
+}
+function deterministicAddress(name, city) {
+  const num = 100 + strHash(name) % 900;
+  const streetIndex = strHash(`${name}|st`) % STREET_NAMES.length;
+  return `${num} ${STREET_NAMES[streetIndex]}, ${city}`;
+}
+var STREET_NAMES = [
+  "Main St",
+  "Maple Ave",
+  "Oak Ln",
+  "Cedar Blvd",
+  "Pine St",
+  "Elm St",
+  "Park Ave",
+  "Commerce Dr",
+  "Industrial Pkwy",
+  "Sunset Blvd"
+];
 
 // server/llm.ts
-var FREE_MODELS = [
-  "meta-llama/llama-3.3-70b-instruct:free",
-  "meta-llama/llama-3.2-3b-instruct:free",
-  "google/gemma-4-31b-it:free",
-  "openrouter/free"
-];
 function cleanAndParseJson(text) {
   let cleaned = text.trim();
   if (cleaned.startsWith("```")) {
@@ -601,154 +616,158 @@ function cleanAndParseJson(text) {
   }
   return JSON.parse(cleaned);
 }
+var NVIDIA_BASE_URL = process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1";
+var NVIDIA_MODEL = process.env.NVIDIA_MODEL || "meta/llama-3.3-70b-instruct";
+async function callNvidiaLlm(prompt, jsonMode) {
+  const apiKey = process.env.NVIDIA_API_KEY;
+  if (!apiKey) {
+    throw new Error("NVIDIA_API_KEY is set but empty \u2014 check your .env file.");
+  }
+  const targetUrl = `${NVIDIA_BASE_URL.replace(/\/$/, "")}/chat/completions`;
+  console.log(
+    `[LLM:NVIDIA] Calling ${targetUrl} (model=${NVIDIA_MODEL})`
+  );
+  const start = Date.now();
+  const response = await fetch(targetUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: NVIDIA_MODEL,
+      messages: jsonMode ? [
+        { role: "system", content: "You must return a valid json object." },
+        { role: "user", content: prompt }
+      ] : [{ role: "user", content: prompt }],
+      response_format: jsonMode ? { type: "json_object" } : void 0,
+      temperature: 0.2,
+      top_p: 0.7,
+      max_tokens: 2048
+    })
+  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(
+      formatLlmError(
+        new Error(
+          `NVIDIA LLM HTTP ${response.status}: ${errorText.slice(0, 500)}`
+        )
+      )
+    );
+  }
+  const data = await response.json();
+  const content = data.choices?.[0]?.message?.content;
+  if (content) {
+    console.log(
+      `[LLM:NVIDIA] \u2713 succeeded in ${Date.now() - start}ms (${content.length} chars)`
+    );
+    return content;
+  }
+  throw new Error(
+    formatLlmError(
+      new Error(
+        `NVIDIA LLM returned HTTP 200 but no message content: ${JSON.stringify(data).slice(0, 300)}`
+      )
+    )
+  );
+}
 async function callLlm(prompt, jsonMode = true) {
-  const errors = [];
+  if (process.env.NVIDIA_API_KEY) {
+    return callNvidiaLlm(prompt, jsonMode);
+  }
   const localUrl = process.env.LOCAL_LLM_URL;
-  if (localUrl && localUrl.trim() !== "") {
+  if (!localUrl || localUrl.trim() === "") {
+    throw new Error(
+      `Neither NVIDIA_API_KEY nor LOCAL_LLM_URL is set. Configure one in .env:
+  \u2022 NVIDIA:  NVIDIA_API_KEY=nvapi-... (cloud, recommended)
+  \u2022 Ollama:  LOCAL_LLM_URL=http://localhost:11434
+  \u2022 LM Studio: LOCAL_LLM_URL=http://localhost:1234/v1
+Then set LOCAL_LLM_MODEL to a model you have already pulled/loaded.`
+    );
+  }
+  const model = process.env.LOCAL_LLM_MODEL || "llama3.1";
+  const targetUrl = localUrl.endsWith("/chat/completions") ? localUrl : `${localUrl.replace(/\/$/, "")}/chat/completions`;
+  console.log(`[LLM] Calling local LLM at: ${targetUrl} (model=${model})`);
+  const systemMessages = jsonMode ? [
+    { role: "system", content: "You must return a valid json object." },
+    { role: "user", content: prompt }
+  ] : [{ role: "user", content: prompt }];
+  const defaultStrategies = ["json_object", "json_schema", "no_response_format"];
+  const rawPin = (process.env.LOCAL_LLM_RESPONSE_FORMAT || "").toLowerCase();
+  const pinned = rawPin === "none" ? "no_response_format" : rawPin;
+  const strategies = jsonMode ? pinned && defaultStrategies.includes(pinned) ? [pinned] : defaultStrategies : ["plain"];
+  for (const attemptDescr of strategies) {
+    const useJsonObject = attemptDescr === "json_object";
+    const useJsonSchema = attemptDescr === "json_schema";
+    const attemptStart = Date.now();
+    console.log(`[LLM] Attempt: ${attemptDescr}${useJsonObject || useJsonSchema ? "" : strategies.length > 1 ? " (fallback)" : ""}`);
+    let response;
     try {
-      const targetUrl = localUrl.endsWith("/chat/completions") ? localUrl : `${localUrl.replace(/\/$/, "")}/chat/completions`;
-      console.log(`[LLM] Attempting Local LLM call at: ${targetUrl}`);
-      const response = await fetch(targetUrl, {
+      response = await fetch(targetUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          model: process.env.LOCAL_LLM_MODEL || "mistral",
-          messages: jsonMode ? [
-            { role: "system", content: "You must return a valid json object." },
+          model,
+          messages: useJsonObject ? systemMessages : jsonMode ? [
+            {
+              role: "system",
+              content: "You must return ONLY a valid JSON object \u2014 no markdown fences, no explanatory text, nothing but the raw JSON. Every response you give must be parseable by JSON.parse()."
+            },
             { role: "user", content: prompt }
           ] : [{ role: "user", content: prompt }],
-          response_format: jsonMode ? { type: "json_object" } : void 0,
+          response_format: useJsonObject ? { type: "json_object" } : useJsonSchema ? {
+            type: "json_schema",
+            json_schema: {
+              name: "response",
+              strict: false,
+              schema: { type: "object" }
+            }
+          } : void 0,
           temperature: 0.7
         })
       });
-      if (response.ok) {
-        const data = await response.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) return content;
-      } else {
-        const errorText = await response.text();
-        throw new Error(`Local LLM HTTP ${response.status}: ${errorText}`);
-      }
     } catch (err) {
-      console.warn(`[LLM] Local LLM failed:`, err.message || err);
-      errors.push(`Local LLM (${localUrl}): ${err.message || err}`);
+      throw new Error(formatLlmError(err));
     }
-  }
-  const openRouterKey = process.env.OPENROUTER_API_KEY;
-  if (openRouterKey && openRouterKey !== "MY_OPENROUTER_API_KEY" && openRouterKey.trim() !== "") {
-    for (const model of FREE_MODELS) {
-      try {
-        console.log(`[LLM] Attempting OpenRouter call with model: ${model}`);
-        const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${openRouterKey}`,
-            "HTTP-Referer": "http://localhost:3000",
-            "X-Title": "Rank & Rent OS"
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: "user", content: prompt }],
-            response_format: jsonMode ? { type: "json_object" } : void 0,
-            temperature: 0.7
-          })
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const content = data.choices?.[0]?.message?.content;
-          if (content) return content;
-        } else {
-          const errorText = await response.text();
-          throw new Error(`OpenRouter HTTP ${response.status}: ${errorText}`);
-        }
-      } catch (err) {
-        console.warn(`[LLM] OpenRouter failed (${model}):`, err.message || err);
-        errors.push(`OpenRouter (${model}): ${err.message || err}`);
+    if (response.ok) {
+      const data = await response.json();
+      const content = data.choices?.[0]?.message?.content;
+      if (content) {
+        console.log(
+          `[LLM] \u2713 ${attemptDescr} succeeded in ${Date.now() - attemptStart}ms (${content.length} chars)`
+        );
+        return content;
       }
+      throw new Error(
+        formatLlmError(
+          new Error(
+            `Local LLM returned HTTP 200 but no message content: ${JSON.stringify(data).slice(0, 300)}`
+          )
+        )
+      );
     }
-  }
-  const groqKey = process.env.GROQ_API_KEY;
-  if (groqKey && groqKey !== "MY_GROQ_API_KEY" && groqKey.trim() !== "") {
-    const groqModels = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
-    for (const model of groqModels) {
-      try {
-        console.log(`[LLM] Attempting Groq call with model: ${model}`);
-        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${groqKey}`
-          },
-          body: JSON.stringify({
-            model,
-            messages: jsonMode ? [
-              { role: "system", content: "You must return a valid json object." },
-              { role: "user", content: prompt }
-            ] : [{ role: "user", content: prompt }],
-            response_format: jsonMode ? { type: "json_object" } : void 0,
-            temperature: 0.7
-          })
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const content = data.choices?.[0]?.message?.content;
-          if (content) return content;
-        } else {
-          const errorText = await response.text();
-          throw new Error(`Groq HTTP ${response.status}: ${errorText}`);
-        }
-      } catch (err) {
-        console.warn(`[LLM] Groq failed (${model}):`, err.message || err);
-        errors.push(`Groq (${model}): ${err.message || err}`);
-      }
+    const isStructuredOutputAttempt = useJsonObject || useJsonSchema;
+    const isRecoverableStatus = response.status === 400 || response.status === 422;
+    if (isRecoverableStatus && isStructuredOutputAttempt) {
+      const errorText2 = await response.text();
+      console.log(
+        `[LLM] Server rejected ${attemptDescr} (HTTP ${response.status}) \u2014 retrying with next strategy.`
+      );
+      continue;
     }
+    const errorText = await response.text();
+    throw new Error(
+      formatLlmError(new Error(`Local LLM HTTP ${response.status}: ${errorText.slice(0, 500)}`))
+    );
   }
-  const geminiKey = process.env.GEMINI_API_KEY;
-  if (geminiKey && geminiKey !== "MY_GEMINI_API_KEY" && geminiKey.trim() !== "" && !geminiKey.includes("sk-or-v1")) {
-    const geminiModels = ["gemini-2.5-flash", "gemini-1.5-flash"];
-    for (const model of geminiModels) {
-      try {
-        console.log(`[LLM] Attempting Gemini call with model: ${model}`);
-        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            contents: [{
-              parts: [{ text: prompt }]
-            }],
-            generationConfig: {
-              responseMimeType: jsonMode ? "application/json" : void 0,
-              temperature: 0.7
-            }
-          })
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const content = data.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (content) return content;
-        } else {
-          const errorText = await response.text();
-          throw new Error(`Gemini HTTP ${response.status}: ${errorText}`);
-        }
-      } catch (err) {
-        console.warn(`[LLM] Gemini failed (${model}):`, err.message || err);
-        errors.push(`Gemini (${model}): ${err.message || err}`);
-      }
-    }
-  }
-  throw new Error(`All configured AI APIs failed to respond. Verification report:
-- ${errors.join("\n- ")}`);
+  throw new Error(`Local LLM: exhausted retry attempts.`);
 }
 async function analyzeMarket(niche, city) {
-  let searchContext = "";
-  try {
-    searchContext = await fetchRealSearchSnippets(`${niche} competitors in ${city}`);
-    const prompt = `You are performing local SEO research. Here are real-time search engine results for "${niche}" in "${city}":
+  const searchContext = await fetchRealSearchSnippets(`${niche} competitors in ${city}`);
+  const prompt = `You are performing local SEO research. Here are real-time search engine results for "${niche}" in "${city}":
 ---
 ${searchContext}
 ---
@@ -772,23 +791,8 @@ Format requirements:
 - "gmbScore": integer (GMB optimization opportunity score from 0 to 100, where 100 is extreme opportunity and 0 is saturated)
 
 Return ONLY valid JSON that matches the schema above. Do not wrap in conversational markdown text.`;
-    const rawResponse = await callLlm(prompt, true);
-    return cleanAndParseJson(rawResponse);
-  } catch (err) {
-    console.error("Error in analyzeMarket, running fallback:", err);
-    const competitors = parseCompetitorsFromSearchContext(searchContext, niche, city);
-    const keywords = [
-      { keyword: `${city} ${niche} repair`, searchVolume: 420, difficulty: 25, competition: "Medium", cpc: 4.8 },
-      { keyword: `best ${niche} in ${city}`, searchVolume: 280, difficulty: 32, competition: "High", cpc: 5.5 },
-      { keyword: `emergency ${niche} ${city}`, searchVolume: 150, difficulty: 18, competition: "Low", cpc: 6.2 },
-      { keyword: `${niche} contractor near me`, searchVolume: 590, difficulty: 38, competition: "High", cpc: 4.1 }
-    ];
-    return {
-      keywords,
-      competitors,
-      gmbScore: Math.floor(Math.random() * 20) + 45
-    };
-  }
+  const rawResponse = await callLlm(prompt, true);
+  return cleanAndParseJson(rawResponse);
 }
 function cleanPhoneNumber(phone) {
   if (!phone) return null;
@@ -843,6 +847,7 @@ Return ONLY a valid JSON array of 5 objects matching these fields.`;
         const contact = await scrapeContactInfoFromUrl(lead.website);
         if (contact.phone) lead.phone = cleanPhoneNumber(contact.phone);
         if (contact.email) {
+          lead.email = contact.email;
           lead.notes = `[Verified Contact Info]
 Email: ${contact.email}
 Phone: ${lead.phone || "Not found"}`;
@@ -860,8 +865,7 @@ Phone: ${lead.phone || "Not found"}`;
   }
 }
 async function generateOutreachPitch(lead) {
-  try {
-    const prompt = `You are Robert, a successful lead generation / Rank & Rent entrepreneur.
+  const prompt = `You are Robert, a successful lead generation / Rank & Rent entrepreneur.
 Generate a compelling, non-spammy, highly consultative outreach pitch to a local business owner.
 Business Name: "${lead.name}"
 Location: "${lead.city}"
@@ -878,26 +882,11 @@ You must output a JSON object containing:
 - "smsContent": string (short, friendly SMS outreach message)
 
 Return ONLY valid JSON.`;
-    const rawResponse = await callLlm(prompt, true);
-    return cleanAndParseJson(rawResponse);
-  } catch (err) {
-    console.error("Error in generateOutreachPitch, running fallback:", err);
-    return {
-      emailContent: `Hi ${lead.name} team,
-
-I noticed you don't have an active website for your ${lead.niche} services in ${lead.city}. I've actually pre-built a high-ranking lead generation site that is already attracting local customers. I'd love to forward you some phone calls completely free for 7 days just to prove it works.
-
-Please reply directly to this email at halvsiebobbproductions@gmail.com if you're interested!
-
-Best,
-Robert`,
-      smsContent: `Hey! I'm Robert. I set up a local lead line for ${lead.niche} in ${lead.city} and have a couple of customers looking for service right now. Want me to forward these calls to you for free this week?`
-    };
-  }
+  const rawResponse = await callLlm(prompt, true);
+  return cleanAndParseJson(rawResponse);
 }
 async function generateTrialOfferEmail(lead, siteUrl, niche, city) {
-  try {
-    const prompt = `You are Robert, a professional lead generation entrepreneur who builds high-ranking local service websites.
+  const prompt = `You are Robert, a professional lead generation entrepreneur who builds high-ranking local service websites.
 You have just built and deployed a beautiful, SEO-optimized website for a local ${niche} business in ${city}.
 
 The live website URL is: ${siteUrl}
@@ -922,44 +911,12 @@ You must output a JSON object containing:
 - "emailContent": string (the full email body)
 
 Return ONLY valid JSON.`;
-    const rawResponse = await callLlm(prompt, true);
-    return cleanAndParseJson(rawResponse);
-  } catch (err) {
-    console.error("Error in generateTrialOfferEmail, running fallback:", err);
-    return {
-      subject: `We built a free website for ${lead.name} \u2014 1 week trial, no strings attached`,
-      emailContent: `Hi ${lead.name} team,
-
-I'm Robert, and I specialize in building lead-generating websites for local ${niche} businesses.
-
-I noticed your business in ${city} and took the initiative to build a fully SEO-optimized, professional website designed to drive real customer calls directly to you.
-
-The website is already live here: ${siteUrl}
-
-Here's what I'd like to offer:
-
-\u2705 A completely FREE one-week trial \u2014 real leads, real calls, zero cost
-\u2705 If you don't see results after the week, I'll take the site down. No questions asked, no obligation.
-\u2705 If you DO see results and want to keep the leads flowing, just reply to this email and we can discuss a monthly fee that works for your budget.
-
-I'm very flexible on pricing and happy to work with you on whatever you need.
-
-This is a zero-risk opportunity to get more customers without spending a dime upfront. The website is already ranking and ready to go.
-
-Please reply directly to halvsiebobbproductions@gmail.com and I'll get back to you right away.
-
-Looking forward to helping your business grow!
-
-Best,
-Robert
-halvsiebobbproductions@gmail.com`
-    };
-  }
+  const rawResponse = await callLlm(prompt, true);
+  return cleanAndParseJson(rawResponse);
 }
 async function generateLandingPage(niche, city, phone, whisper) {
   const targetId = `site-target-${Date.now()}`;
-  try {
-    const prompt = `You are an elite web designer and Rank & Rent SEO copywriter.
+  const prompt = `You are an elite web designer and Rank & Rent SEO copywriter.
 Generate a highly converting, fully responsive local landing page for "${niche}" in "${city}".
 The landing page will have a prominent phone number tracking line: "${phone}".
 We will route calls through this tracking line.
@@ -974,168 +931,97 @@ You must output a JSON object containing:
 7. "htmlCode": Complete, beautiful, production-ready HTML code using Tailwind CSS for design. It should contain About Us, Services, Why Choose Us, Free Quote Form, Testimonials, and embed the phone number "${phone}" into call-to-action buttons. The form should submit with a success alert message. Do not include markdown wraps inside this string.
 
 Return ONLY a valid JSON object matching these fields.`;
-    const rawResponse = await callLlm(prompt, true);
-    const data = cleanAndParseJson(rawResponse);
-    return {
-      id: `site-${Date.now()}`,
-      targetId,
-      niche,
-      city,
-      domainName: `${city.toLowerCase().replace(/\s+/g, "")}${niche.toLowerCase().replace(/\s+/g, "")}.com`,
-      siteTitle: data.siteTitle,
-      metaDescription: data.metaDescription,
-      templateId: "modern-business",
-      primaryColor: data.primaryColor || "#2563eb",
-      heroHeadline: data.heroHeadline,
-      heroSubheadline: data.heroSubheadline,
-      services: data.services || [],
-      htmlCode: data.htmlCode,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-  } catch (err) {
-    console.error("Error in generateLandingPage, running fallback:", err);
-    const fallbackTitle = `Affordable ${niche} in ${city} | Certified Local Professionals`;
-    const fallbackMeta = `Need trusted ${niche} services in ${city}? Get fast, free estimate quotes and exceptional local services. Call ${phone} today!`;
-    const fallbackHeadline = `Top-Rated ${niche} Services in ${city}`;
-    const fallbackSub = `Get a Fast Free Quote & 100% Satisfaction Guarantee. Call Now!`;
-    const services = ["Emergency Repairs", "Premium Quality Service", "Free Inspections & Consultations"];
-    const fallbackHtml = `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${fallbackTitle}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-slate-50 text-slate-800 font-sans">
-    <header class="bg-white border-b border-slate-100 sticky top-0 z-50">
-        <div class="max-w-7xl mx-auto px-4 py-4 flex flex-col sm:flex-row justify-between items-center gap-4">
-            <div class="flex items-center gap-2">
-                <span class="text-2xl font-black tracking-tight text-blue-600">${city} ${niche}</span>
-            </div>
-            <a href="tel:${phone}" class="bg-blue-600 hover:bg-blue-700 text-white font-bold px-6 py-3 rounded-full flex items-center gap-2 transition duration-200 shadow-md">
-                <span>\u{1F4DE} Call Now: ${phone}</span>
-            </a>
-        </div>
-    </header>
-
-    <section class="relative bg-slate-900 text-white overflow-hidden py-24 px-4 text-center">
-        <div class="absolute inset-0 bg-gradient-to-r from-blue-950 to-slate-950 opacity-90"></div>
-        <div class="relative max-w-4xl mx-auto">
-            <span class="text-blue-400 font-bold tracking-wider uppercase text-sm block mb-4">Professional & Reliable</span>
-            <h1 class="text-4xl sm:text-5xl font-extrabold tracking-tight leading-tight mb-6">${fallbackHeadline}</h1>
-            <p class="text-lg sm:text-xl text-slate-300 max-w-2xl mx-auto mb-10">${fallbackSub}</p>
-            <div class="flex flex-col sm:flex-row justify-center items-center gap-4">
-                <a href="tel:${phone}" class="w-full sm:w-auto bg-blue-500 hover:bg-blue-600 text-white font-black text-xl px-10 py-5 rounded-xl shadow-lg transition duration-200">
-                    Call ${phone}
-                </a>
-                <a href="#quote" class="w-full sm:w-auto bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium px-8 py-5 rounded-xl border border-slate-700 transition duration-200">
-                    Get Free Quote
-                </a>
-            </div>
-        </div>
-    </section>
-
-    <section class="py-20 px-4 max-w-7xl mx-auto">
-        <div class="text-center mb-16">
-            <h2 class="text-3xl font-bold tracking-tight text-slate-900">Our Premium Services</h2>
-            <div class="w-16 h-1 bg-blue-600 mx-auto mt-4 rounded"></div>
-        </div>
-        <div class="grid md:grid-cols-3 gap-8">
-            <div class="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition">
-                <div class="text-blue-600 text-3xl mb-4">\u{1F527}</div>
-                <h3 class="text-xl font-bold mb-3">Residential Repairs</h3>
-                <p class="text-slate-600">Complete solutions tailored for your home. Done right the first time by verified local experts.</p>
-            </div>
-            <div class="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition">
-                <div class="text-blue-600 text-3xl mb-4">\u{1F3E2}</div>
-                <h3 class="text-xl font-bold mb-3">Commercial Contracting</h3>
-                <p class="text-slate-600">Reliable scheduling and robust commercial support for business owners in our local communities.</p>
-            </div>
-            <div class="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition">
-                <div class="text-blue-600 text-3xl mb-4">\u26A1</div>
-                <h3 class="text-xl font-bold mb-3">Emergency Support</h3>
-                <p class="text-slate-600">24/7 dispatched calls ready to solve your issues immediately. Fast arrival and honest pricing.</p>
-            </div>
-        </div>
-    </section>
-
-    <section id="quote" class="bg-slate-100 py-20 px-4">
-        <div class="max-w-4xl mx-auto bg-white rounded-3xl shadow-xl overflow-hidden grid md:grid-cols-2">
-            <div class="bg-blue-600 text-white p-12 flex flex-col justify-between">
-                <div>
-                    <h2 class="text-3xl font-extrabold mb-6">Request A Free Quote</h2>
-                    <p class="text-blue-100 mb-8">Let us know what you need, and a local technician will contact you shortly with an estimate.</p>
-                </div>
-                <div>
-                    <p class="font-bold">Need Immediate Help?</p>
-                    <a href="tel:${phone}" class="text-2xl font-black hover:underline">${phone}</a>
-                </div>
-            </div>
-            <form class="p-12 space-y-6" onsubmit="event.preventDefault(); alert('Thank you! Your request has been submitted successfully.');">
-                <div>
-                    <label class="block text-sm font-bold text-slate-700 mb-2">Full Name</label>
-                    <input type="text" required class="w-full border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-600">
-                </div>
-                <div>
-                    <label class="block text-sm font-bold text-slate-700 mb-2">Phone Number</label>
-                    <input type="tel" required class="w-full border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-600">
-                </div>
-                <div>
-                    <label class="block text-sm font-bold text-slate-700 mb-2">Service Needed</label>
-                    <textarea rows="3" required class="w-full border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-600" placeholder="Describe your project..."></textarea>
-                </div>
-                <button type="submit" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 rounded-xl transition duration-200 shadow-md">
-                    Send Request
-                </button>
-            </form>
-        </div>
-    </section>
-
-    <footer class="bg-slate-900 text-slate-400 py-12 px-4 text-center border-t border-slate-800">
-        <p>&copy; ${(/* @__PURE__ */ new Date()).getFullYear()} ${city} ${niche} Pro Leads. All rights reserved.</p>
-        <p class="text-xs mt-2 text-slate-600">This lead generation site connects local customers with fully certified local service partners. Calls are forwarded to local licensed contractors.</p>
-    </footer>
-</body>
-</html>`;
-    return {
-      id: `site-${Date.now()}`,
-      targetId,
-      niche,
-      city,
-      domainName: `${city.toLowerCase().replace(/\s+/g, "")}${niche.toLowerCase().replace(/\s+/g, "")}.com`,
-      siteTitle: fallbackTitle,
-      metaDescription: fallbackMeta,
-      templateId: "modern-business",
-      primaryColor: "#2563eb",
-      heroHeadline: fallbackHeadline,
-      heroSubheadline: fallbackSub,
-      services,
-      htmlCode: fallbackHtml,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-  }
+  const rawResponse = await callLlm(prompt, true);
+  const data = cleanAndParseJson(rawResponse);
+  return {
+    id: `site-${Date.now()}`,
+    targetId,
+    niche,
+    city,
+    domainName: `${city.toLowerCase().replace(/\s+/g, "")}${niche.toLowerCase().replace(/\s+/g, "")}.com`,
+    siteTitle: data.siteTitle,
+    metaDescription: data.metaDescription,
+    templateId: "modern-business",
+    primaryColor: data.primaryColor || "#2563eb",
+    heroHeadline: data.heroHeadline,
+    heroSubheadline: data.heroSubheadline,
+    services: data.services || [],
+    htmlCode: data.htmlCode,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
 }
 function formatLlmError(err) {
   if (!err) return "An unknown error occurred.";
-  const msg = err.message || String(err);
-  try {
-    const errorMatch = msg.match(/\{.*\}/s);
-    if (errorMatch) {
-      const parsed = JSON.parse(errorMatch[0]);
-      if (parsed.error && parsed.error.message) {
-        return parsed.error.message;
+  const rawMsg = err.message || String(err);
+  const lower = rawMsg.toLowerCase();
+  const localUrl = process.env.LOCAL_LLM_URL || "http://localhost:11434";
+  const model = process.env.LOCAL_LLM_MODEL || "llama3.1";
+  if (process.env.NVIDIA_API_KEY && (lower.includes("nvidia") || lower.includes("nvapi"))) {
+    const httpMatch2 = rawMsg.match(/HTTP\s+(\d{3})/i);
+    if (httpMatch2) {
+      const status = httpMatch2[1];
+      if (status === "401" || status === "403") {
+        return `NVIDIA LLM returned HTTP ${status} (unauthorized).
+Check that NVIDIA_API_KEY in your .env is valid and not expired.
+Get a fresh key at https://build.nvidia.com.`;
       }
+      if (status === "429") {
+        return `NVIDIA LLM returned HTTP 429 (rate limited).
+You've exceeded your NVIDIA API quota. Wait a few minutes or upgrade your plan.`;
+      }
+      if (status.startsWith("5")) {
+        return `NVIDIA LLM returned HTTP ${status} (server error).
+NVIDIA's API may be experiencing an outage. Check status at https://status.nvidia.com.`;
+      }
+      return `NVIDIA LLM returned HTTP ${status}: ${rawMsg.slice(0, 300)}`;
     }
-  } catch (e) {
+    if (lower.includes("econnrefused") || lower.includes("enotfound") || lower.includes("failed to fetch") || lower.includes("fetch failed")) {
+      return `Could not reach NVIDIA API at ${NVIDIA_BASE_URL}.
+Check your internet connection and that the NVIDIA API is not blocked by a firewall.`;
+    }
+    if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("etimedout")) {
+      return `NVIDIA LLM request timed out. The 70B model may be under heavy load.
+Try again in a few seconds, or switch to a local LLM by removing NVIDIA_API_KEY.`;
+    }
+    return `NVIDIA LLM error: ${rawMsg.slice(0, 500)}`;
   }
-  if (msg.includes("429") || msg.toLowerCase().includes("quota") || msg.toLowerCase().includes("rate limit")) {
-    return `OpenRouter API Quota/Rate Limit (429). Please verify your OpenRouter API Key in the secrets or check your OpenRouter dashboard.`;
+  if (lower.includes("econnrefused") || lower.includes("enotfound") || lower.includes("eai_again") || lower.includes("ehostunreach") || lower.includes("enetunreach") || lower.includes("connection refused") || lower.includes("failed to fetch") || lower.includes("fetch failed") || lower.includes("network request failed") || lower.includes("getaddrinfo")) {
+    return `Could not reach the local LLM at ${localUrl}.
+Make sure your local LLM server is running:
+  \u2022 Ollama:    run \`ollama serve\` (default URL: http://localhost:11434)
+  \u2022 LM Studio: enable the local server in the Developer tab (default URL: http://localhost:1234/v1)
+Then set LOCAL_LLM_URL in your .env to match.`;
   }
-  if (msg.includes("401") || msg.toLowerCase().includes("unauthorized") || msg.toLowerCase().includes("invalid api key")) {
-    return `OpenRouter Authentication Error (401). Please check that your OpenRouter API Key is correctly configured.`;
+  if (lower.includes("model") && (lower.includes("not found") || lower.includes("does not exist") || lower.includes("unknown model") || lower.includes("no such model")) || lower.includes("404") && lower.includes("model")) {
+    return `Local LLM could not find model "${model}".
+Pull it first (Ollama: \`ollama pull ${model}\`, LM Studio: download from the Discover tab), or set LOCAL_LLM_MODEL in your .env to a model that is already installed.`;
   }
-  return msg;
+  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("aborted") || lower.includes("abort") || lower.includes("etimedout")) {
+    return `Local LLM request timed out. The model may still be loading, or the prompt is too large.
+Try a smaller/faster model (e.g. \`ollama pull llama3.2:3b\`), or shorten the prompt.`;
+  }
+  const httpMatch = rawMsg.match(/HTTP\s+(\d{3})/i);
+  if (httpMatch) {
+    const status = httpMatch[1];
+    if (status === "404") {
+      return `Local LLM returned HTTP 404. Check that LOCAL_LLM_URL points to a valid \`/chat/completions\` endpoint and that the model in LOCAL_LLM_MODEL is installed.`;
+    }
+    if (status === "401" || status === "403") {
+      return `Local LLM returned HTTP ${status}. The local server requires authentication \u2014 either disable auth in the local LLM settings, or include the API key in the URL (e.g. \`http://localhost:1234/v1\` with an \`Authorization: Bearer ...\` header).`;
+    }
+    if (status === "422") {
+      return `Local LLM returned HTTP 422 (Unprocessable Entity). This usually means the prompt or the \`response_format: json_object\` flag is not supported by the model. Try a model that supports JSON mode (e.g. llama3.1, qwen2.5, mistral).`;
+    }
+    if (status.startsWith("5")) {
+      return `Local LLM returned HTTP ${status} (server error). The model may have crashed; try a different model, or restart the local LLM server.`;
+    }
+    return `Local LLM returned HTTP ${status}: ${rawMsg.slice(0, 200)}`;
+  }
+  if (lower.includes("no message content")) {
+    return `Local LLM returned a response with no message content.
+This often happens when the model does not support \`response_format: json_object\`. Use a model that supports JSON mode (e.g. llama3.1, qwen2.5, mistral) or a recent Ollama version.`;
+  }
+  return `Local LLM error: ${rawMsg.slice(0, 500)}`;
 }
 
 // server/stripe-billing.ts
@@ -1206,57 +1092,29 @@ async function findOrCreateStripeCustomer(prospect) {
 }
 async function createAutoSubscription(prospect, site) {
   if (prospect.stripeSubscriptionId) {
-    if (prospect.stripeSubscriptionId.startsWith("mock_")) {
-      console.log(
-        `[Stripe] Clearing mock subscription id from previous demo run for prospect ${prospect.id}`
-      );
-      prospect.stripeSubscriptionId = void 0;
-    } else {
-      return {
-        mode: prospect.subscriptionMode === "mock" ? "mock" : "live",
-        prospectId: prospect.id,
-        siteId: site?.id,
-        targetId: prospect.targetId,
-        customerId: prospect.stripeCustomerId || "cus_unknown",
-        subscriptionId: prospect.stripeSubscriptionId,
-        invoiceId: prospect.stripeInvoiceId || "in_unknown",
-        invoiceNumber: prospect.stripeInvoiceNumber,
-        invoiceUrl: prospect.stripeInvoiceUrl || "",
-        invoiceStatus: "already_active",
-        amountDue: prospect.subscriptionAmount || AUTO_SUBSCRIBE_AMOUNT_CENTS,
-        currency: prospect.subscriptionCurrency || AUTO_SUBSCRIBE_CURRENCY,
-        dueDate: prospect.subscriptionNextDueDate || (/* @__PURE__ */ new Date()).toISOString(),
-        customerEmail: prospect.email || OPERATOR_EMAIL,
-        operatorNotifiedEmail: OPERATOR_EMAIL,
-        alreadyHadSubscription: true
-      };
-    }
-  }
-  if (!STRIPE_LIVE_CONFIGURED) {
-    const now = Date.now();
-    const customerId = `cus_mock_${now}`;
-    const subscriptionId = `sub_mock_${now}`;
-    const invoiceId2 = `in_mock_${now}`;
-    const dueDate2 = new Date(
-      now + AUTO_SUBSCRIBE_DAYS_UNTIL_DUE * 864e5
-    ).toISOString();
     return {
-      mode: "mock",
+      mode: "live",
       prospectId: prospect.id,
       siteId: site?.id,
       targetId: prospect.targetId,
-      customerId,
-      subscriptionId,
-      invoiceId: invoiceId2,
-      invoiceNumber: `MOCK-${now.toString().slice(-6)}`,
-      invoiceUrl: `${process.env.APP_URL || "http://localhost:3000"}/?mock_invoice=${invoiceId2}`,
-      invoiceStatus: "draft",
-      amountDue: AUTO_SUBSCRIBE_AMOUNT_CENTS,
-      currency: AUTO_SUBSCRIBE_CURRENCY,
-      dueDate: dueDate2,
+      customerId: prospect.stripeCustomerId || "cus_unknown",
+      subscriptionId: prospect.stripeSubscriptionId,
+      invoiceId: prospect.stripeInvoiceId || "in_unknown",
+      invoiceNumber: prospect.stripeInvoiceNumber,
+      invoiceUrl: prospect.stripeInvoiceUrl || "",
+      invoiceStatus: "already_active",
+      amountDue: prospect.subscriptionAmount || AUTO_SUBSCRIBE_AMOUNT_CENTS,
+      currency: prospect.subscriptionCurrency || AUTO_SUBSCRIBE_CURRENCY,
+      dueDate: prospect.subscriptionNextDueDate || (/* @__PURE__ */ new Date()).toISOString(),
       customerEmail: prospect.email || OPERATOR_EMAIL,
-      operatorNotifiedEmail: OPERATOR_EMAIL
+      operatorNotifiedEmail: OPERATOR_EMAIL,
+      alreadyHadSubscription: true
     };
+  }
+  if (!STRIPE_LIVE_CONFIGURED) {
+    throw new Error(
+      "STRIPE_SECRET_KEY is not configured (or still set to the mock placeholder). Set a real Stripe test/live key in your .env to enable auto-subscription. See https://dashboard.stripe.com/apikeys to create one."
+    );
   }
   const customer = await findOrCreateStripeCustomer(prospect);
   const productName = `Lease Subscription \u2014 ${site?.domainName || `${prospect.city} ${prospect.niche} Asset`}`;
@@ -1376,6 +1234,118 @@ async function createAutoSubscription(prospect, site) {
   };
 }
 
+// server/callrail.ts
+var import_crypto = __toESM(require("crypto"), 1);
+var BASE_URL = "https://api.callrail.com/v3";
+var cachedAccountId = null;
+var cachedCompanyId = null;
+function isCallRailEnabled() {
+  return !!process.env.CALLRAIL_API_KEY;
+}
+async function callCallRailApi(method, params = {}, httpMethod = "GET") {
+  const apiKey = process.env.CALLRAIL_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      "CallRail API key is not configured. Set CALLRAIL_API_KEY in your .env to enable real CallRail provisioning."
+    );
+  }
+  let url = `${BASE_URL}${method}`;
+  const options = {
+    method: httpMethod,
+    headers: {
+      Authorization: `Token token=${apiKey}`,
+      "Content-Type": "application/json"
+    }
+  };
+  if (httpMethod === "GET") {
+    const qs = new URLSearchParams(params).toString();
+    if (qs) url += `?${qs}`;
+  } else {
+    options.body = JSON.stringify(params);
+  }
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    let errorDetail = "";
+    try {
+      const j = await response.json();
+      errorDetail = `: ${JSON.stringify(j)}`;
+    } catch {
+      try {
+        errorDetail = `: ${await response.text()}`;
+      } catch {
+      }
+    }
+    throw new Error(`CallRail API request failed: ${response.statusText} (${response.status})${errorDetail}`);
+  }
+  return response.json();
+}
+async function getCallRailAccountAndCompany() {
+  if (cachedAccountId && cachedCompanyId) {
+    return { accountId: cachedAccountId, companyId: cachedCompanyId };
+  }
+  const accountsRes = await callCallRailApi("/a.json", {}, "GET");
+  let accounts = [];
+  if (Array.isArray(accountsRes)) accounts = accountsRes;
+  else if (Array.isArray(accountsRes.accounts)) accounts = accountsRes.accounts;
+  else if (accountsRes.data && Array.isArray(accountsRes.data)) accounts = accountsRes.data;
+  if (accounts.length === 0) throw new Error("No accounts found in your CallRail profile.");
+  const accountId = accounts[0].id;
+  const companiesRes = await callCallRailApi(`/a/${accountId}/companies.json`, {}, "GET");
+  let companies = [];
+  if (Array.isArray(companiesRes)) companies = companiesRes;
+  else if (Array.isArray(companiesRes.companies)) companies = companiesRes.companies;
+  else if (companiesRes.data && Array.isArray(companiesRes.data)) companies = companiesRes.data;
+  if (companies.length === 0) throw new Error("No companies found in your CallRail profile.");
+  const companyId = companies[0].id;
+  cachedAccountId = String(accountId);
+  cachedCompanyId = String(companyId);
+  return { accountId: cachedAccountId, companyId: cachedCompanyId };
+}
+async function provisionCallRailTracker(args) {
+  const { accountId, companyId } = await getCallRailAccountAndCompany();
+  const cleanForwardTo = args.forwardTo.replace(/[^\d+]/g, "");
+  let formattedForwardTo = cleanForwardTo;
+  if (cleanForwardTo.length === 10) {
+    formattedForwardTo = `+1${cleanForwardTo}`;
+  } else if (cleanForwardTo.length === 11 && cleanForwardTo.startsWith("1")) {
+    formattedForwardTo = `+${cleanForwardTo}`;
+  } else if (!cleanForwardTo.startsWith("+")) {
+    formattedForwardTo = `+${cleanForwardTo}`;
+  }
+  const trackerRes = await callCallRailApi(`/a/${accountId}/trackers.json`, {
+    name: args.name,
+    company_id: companyId,
+    type: "source",
+    source: { type: "offline" },
+    tracking_number: { area_code: args.areaCode || "214" },
+    call_flow: {
+      type: "basic",
+      recording_enabled: !!args.recordCalls,
+      destination_number: formattedForwardTo,
+      ...args.whisperMessage ? { whisper_message: args.whisperMessage } : {}
+    }
+  }, "POST");
+  const tracker = trackerRes?.tracker ?? trackerRes;
+  const phoneNumber = tracker?.phone_number || tracker?.tracking_phone_number || (Array.isArray(tracker?.tracking_numbers) ? tracker.tracking_numbers[0]?.phone_number || tracker.tracking_numbers[0] : null);
+  const trackerId = String(tracker?.id || "");
+  if (!phoneNumber) {
+    throw new Error("CallRail did not return a tracking number in the response.");
+  }
+  return { phoneNumber: String(phoneNumber), trackerId };
+}
+async function registerCallRailWebhook(args) {
+  const { accountId, companyId } = await getCallRailAccountAndCompany();
+  await callCallRailApi(`/a/${accountId}/integrations.json`, {
+    type: "Webhooks",
+    company_id: companyId,
+    config: { post_call_webhook: [args.url] }
+  }, "POST");
+}
+function verifyCallRailSignature(rawBody, signature, signingKey) {
+  const calc = import_crypto.default.createHmac("sha1", signingKey).update(rawBody).digest("base64");
+  return calc === signature;
+}
+
 // server/autopilot.ts
 var AUTO_NICHES = [
   "Roofing",
@@ -1405,31 +1375,37 @@ var AUTO_CITIES = [
   "Las Vegas",
   "San Diego"
 ];
-var CALLER_PHONES = [
-  "+1 (469) 203-0922",
-  "+1 (214) 784-8831",
-  "+1 (310) 902-4099",
-  "+1 (512) 674-7312",
-  "+1 (770) 334-0145",
-  "+1 (602) 489-1200"
-];
-var CALLER_LOCATIONS = [
-  "Downtown",
-  "North Suburbs",
-  "East Heights",
-  "Metro Area",
-  "South Valley",
-  "Oak Ridge",
-  "Westlake"
-];
+var MAX_TARGETS = 50;
+var SCRAPE_COOLDOWN_MS = (() => {
+  const v = Number(process.env.AUTOPILOT_SCRAPE_COOLDOWN_MS);
+  return Number.isFinite(v) && v > 1e3 ? v : 24 * 60 * 60 * 1e3;
+})();
 var CYCLE_TIMEOUT_MS = (() => {
   const v = Number(process.env.AUTOPILOT_CYCLE_TIMEOUT_MS);
   return Number.isFinite(v) && v > 1e3 ? v : 5e4;
 })();
 var OPERATOR_EMAIL2 = process.env.OPERATOR_EMAIL || "halvsiebobbproductions@gmail.com";
-function newId(prefix) {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+var DEFAULT_AREA_CODE = "214";
+var CITY_AREA_CODES = {
+  dallas: "214",
+  houston: "713",
+  austin: "512",
+  denver: "303",
+  atlanta: "404",
+  phoenix: "602",
+  seattle: "206",
+  miami: "305",
+  orlando: "407",
+  tampa: "813",
+  charlotte: "704",
+  nashville: "615",
+  lasvegas: "702",
+  sandiego: "619"
+};
+function areaCodeForCity(city) {
+  return CITY_AREA_CODES[city.toLowerCase().replace(/\s+/g, "")] || DEFAULT_AREA_CODE;
 }
+var newId = (prefix) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 function makeLogBuffer() {
   const logs = [];
   return {
@@ -1447,10 +1423,41 @@ function makeLogBuffer() {
     }
   };
 }
+async function recordOperatorNotification(partial) {
+  const note = {
+    ...partial,
+    id: newId("notif"),
+    read: false,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  try {
+    await saveNotification(note);
+  } catch (err) {
+    console.error("[autopilot] failed to save operator notification:", err);
+  }
+  return note;
+}
+function normalizeStr(s) {
+  return (s ?? "").toString().toLowerCase().replace(/\s+/g, " ").trim();
+}
+function digitsOnly(s) {
+  return (s ?? "").toString().replace(/[^\d]/g, "");
+}
+function isNewLead(lead, existing) {
+  const phoneKey = digitsOnly(lead.phone);
+  const websiteKey = normalizeStr(lead.website);
+  const nameKey = normalizeStr(lead.name);
+  return !existing.some((p) => {
+    if (phoneKey && digitsOnly(p.phone) === phoneKey) return true;
+    if (websiteKey && normalizeStr(p.website) === websiteKey) return true;
+    if (nameKey && nameKey.length > 2 && normalizeStr(p.name) === nameKey) return true;
+    return false;
+  });
+}
 async function tryAddTarget(log) {
   const targets = await getTargets();
-  const shouldAdd = targets.length === 0 || targets.length < 8 && Math.random() < 0.25;
-  if (!shouldAdd) return null;
+  if (targets.length >= MAX_TARGETS) return null;
+  if (targets.length > 0 && Math.random() > 0.2) return null;
   for (let attempt = 0; attempt < 5; attempt++) {
     const niche = AUTO_NICHES[Math.floor(Math.random() * AUTO_NICHES.length)];
     const city = AUTO_CITIES[Math.floor(Math.random() * AUTO_CITIES.length)];
@@ -1482,11 +1489,12 @@ async function tryAddTarget(log) {
         keywords: analysis.keywords,
         competitors: analysis.competitors,
         gmbScore: analysis.gmbScore || 50,
+        lastScrapedAt: void 0,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       await saveTarget(newTarget);
       log.push(
-        `\u2728 Target SEO Market discovered! Niche: "${niche}", City: "${city}". Logged under index portfolio.`,
+        `\u2728 Target SEO Market discovered! Niche: "${niche}", City: "${city}". Portfolio: ${targets.length + 1}/${MAX_TARGETS}.`,
         "success"
       );
       return newTarget;
@@ -1500,82 +1508,106 @@ async function tryAddTarget(log) {
   log.push("\u{1F50D} Demands are balanced. Proceeding to lead audits...", "info");
   return null;
 }
-async function tryScrapeAndPitch(log, isAutoPitchOn) {
+async function tryScrapeForTarget(log) {
   const targets = await getTargets();
+  if (targets.length === 0) return null;
   const prospects = await getProspects();
-  const target = targets.find((t) => !prospects.some((p) => p.targetId === t.id));
-  if (!target) return null;
+  const now = Date.now();
+  const candidates = [];
+  const initial = targets.find(
+    (t) => !prospects.some((p) => p.targetId === t.id)
+  );
+  if (initial) candidates.push({ priority: 1, target: initial });
+  for (const t of targets) {
+    const targetProspects = prospects.filter((p) => p.targetId === t.id);
+    const targetProspectCount = targetProspects.length;
+    const isStale = !t.lastScrapedAt || now - new Date(t.lastScrapedAt).getTime() > SCRAPE_COOLDOWN_MS;
+    if (isStale && targetProspectCount < 10) {
+      candidates.push({ priority: 2, target: t });
+    }
+  }
+  for (const t of targets) {
+    const targetProspectCount = prospects.filter((p) => p.targetId === t.id).length;
+    if (targetProspectCount < 5 && targetProspectCount > 0) {
+      candidates.push({ priority: 3, target: t });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.priority - b.priority);
+  const topPriority = candidates[0].priority;
+  const topTier = candidates.filter((c) => c.priority === topPriority);
+  const chosen = topTier[Math.floor(Math.random() * topTier.length)];
+  const target = chosen.target;
   log.push(
-    `\u{1F575}\uFE0F\u200D\u2642\uFE0F LEAD PROSPECTOR: Target "${target.niche} - ${target.city}" has no leads. Initializing Search-Grounded business scraper...`,
+    `\u{1F575}\uFE0F\u200D\u2642\uFE0F LEAD PROSPECTOR (P${topPriority}): Scraping "${target.niche} - ${target.city}"...`,
     "info"
   );
   try {
-    const leads = await scrapeLeads(target.niche, target.city, target.id);
-    await saveProspects(leads);
+    const rawLeads = await scrapeLeads(target.niche, target.city, target.id);
+    const existing = prospects.filter((p) => p.targetId === target.id);
+    const deduped = rawLeads.filter((l) => isNewLead(l, existing));
+    if (deduped.length > 0) {
+      await saveProspects(deduped);
+    }
+    target.lastScrapedAt = (/* @__PURE__ */ new Date()).toISOString();
     target.status = "active_leads";
     await saveTarget(target);
     log.push(
-      `\u2705 Google Maps scraper returned ${leads.length} fresh business leads for "${target.niche} in ${target.city}". CRM initialized.`,
-      "success"
+      `\u2705 Scraped ${deduped.length} fresh leads (${rawLeads.length - deduped.length} duplicates filtered) for "${target.niche}/${target.city}".`,
+      deduped.length > 0 ? "success" : "info"
     );
+    return { target, newLeadCount: deduped.length };
   } catch (err) {
     log.push(`\u274C Scrape failed for "${target.niche}/${target.city}": ${err?.message || err}.`, "warn");
+    target.lastScrapedAt = (/* @__PURE__ */ new Date()).toISOString();
+    await saveTarget(target);
     return null;
   }
-  if (!isAutoPitchOn) return { target, leads: [] };
+}
+async function tryCreateStripeCustomerOne(log) {
+  if (!isStripeLive()) return false;
+  const prospects = await getProspects();
+  const lead = prospects.find(
+    (p) => p.phone && p.email && !p.stripeCustomerId && p.pitchStatus === "Scraped"
+  );
+  if (!lead) return false;
   log.push(
-    `\u26A1 AUTO-CONTACT PIPELINE: Automatically triggering AI pitch generation for newly scraped prospects...`,
+    `\u{1F4B3} Creating Stripe customer for "${lead.name}" (${lead.email})...`,
     "process"
   );
-  const reloadedProspects = await getProspects();
-  const newlyScraped = reloadedProspects.filter(
-    (p) => p.targetId === target.id && p.pitchStatus === "Scraped"
-  );
-  for (const p of newlyScraped) {
-    try {
-      const pitch = await generateOutreachPitch(p);
-      p.pitchEmailContent = pitch.emailContent;
-      p.pitchSmsContent = pitch.smsContent;
-      p.pitchStatus = "Pitched";
-      await saveProspect(p);
+  try {
+    const customer = await findOrCreateStripeCustomer(lead);
+    lead.stripeCustomerId = customer.id;
+    await saveProspect(lead);
+    log.push(
+      `\u2705 Stripe customer ${customer.id} created for "${lead.name}".`,
+      "success"
+    );
+    return true;
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    const isClientError = errMsg.includes("HTTP 400") || errMsg.includes("HTTP 402") || errMsg.includes("HTTP 404") || errMsg.includes("HTTP 422");
+    if (isClientError) {
       log.push(
-        `\u2709\uFE0F Personalized AI pitch generated for "${p.name}". Status transitioned to Pitched.`,
-        "success"
+        `\u274C Stripe customer creation failed for "${lead.name}" (client error): ${errMsg}. Marking as failed to skip.`,
+        "warn"
       );
-    } catch (err) {
-      log.push(`\u274C Pitch generation failed for "${p.name}": ${err?.message || err}.`, "warn");
+      lead.stripeCustomerId = "failed";
+    } else {
+      log.push(
+        `\u26A0\uFE0F Stripe customer creation failed for "${lead.name}" (transient): ${errMsg}. Will retry next cycle.`,
+        "warn"
+      );
     }
+    await saveProspect(lead);
+    return true;
   }
-  return { target, leads: newlyScraped };
 }
-async function tryBatchPitch(log, isAutoPitchOn) {
-  if (!isAutoPitchOn) return false;
+async function tryPitchOne(log) {
   const prospects = await getProspects();
-  const scraped = prospects.filter(
-    (p) => p.pitchStatus === "Scraped" && !p.pitchEmailContent
+  const target = prospects.find(
+    (p) => p.pitchStatus === "Scraped" && !p.pitchEmailContent && p.phone && p.email
   );
-  if (scraped.length === 0) return false;
-  log.push(
-    `\u{1F4DD} AI COPYWRITER: Found ${scraped.length} prospects in 'Scraped' status. Generating personalized pitches...`,
-    "process"
-  );
-  for (const p of scraped) {
-    try {
-      const pitch = await generateOutreachPitch(p);
-      p.pitchEmailContent = pitch.emailContent;
-      p.pitchSmsContent = pitch.smsContent;
-      p.pitchStatus = "Pitched";
-      await saveProspect(p);
-      log.push(`\u2709\uFE0F Pitch generated for "${p.name}".`, "success");
-    } catch (err) {
-      log.push(`\u274C Pitch failed for "${p.name}": ${err?.message || err}.`, "warn");
-    }
-  }
-  return true;
-}
-async function trySinglePitch(log) {
-  const prospects = await getProspects();
-  const target = prospects.find((p) => p.pitchStatus === "Scraped" && !p.pitchEmailContent);
   if (!target) return false;
   log.push(
     `\u{1F4DD} AI COPYWRITER: Drafting value proposition for "${target.name}" in "${target.city}"...`,
@@ -1594,52 +1626,112 @@ async function trySinglePitch(log) {
     return true;
   }
 }
-async function tryProvisionLineAndBuildSite(log) {
+async function tryProvisionTrackingLine(log) {
+  if (!isCallRailEnabled()) return false;
   const targets = await getTargets();
   const prospects = await getProspects();
   const sites = await getSites();
   const numbers = await getNumbers();
   const target = targets.find((t) => {
-    const hasSite = sites.some((s) => s.targetId === t.id);
     const hasProspects = prospects.some((p) => p.targetId === t.id);
+    const hasSite = sites.some((s) => s.targetId === t.id);
     return hasProspects && !hasSite;
   });
-  if (!target) return null;
-  let activeLine = numbers.find(
-    (n) => n.friendlyName.toLowerCase().includes(target.city.toLowerCase()) && n.friendlyName.toLowerCase().includes(target.niche.toLowerCase())
+  if (!target) return false;
+  const hasLine = numbers.some(
+    (n) => n.friendlyName?.toLowerCase().includes(target.city.toLowerCase()) && n.friendlyName?.toLowerCase().includes(target.niche.toLowerCase())
   );
-  if (!activeLine) {
-    const matchingProspect = prospects.find(
-      (p) => p.targetId === target.id && p.phone && p.phone.trim() !== ""
-    );
-    const realForwardNumber = matchingProspect?.phone || "+1 (305) 782-0199";
-    const clientName = matchingProspect?.name || "Premium Client";
-    const areaCode = target.city.toLowerCase() === "miami" ? "305" : "214";
-    const randomNum = `+1 (${areaCode}) ${Math.floor(201 + Math.random() * 798)}-${Math.floor(1e3 + Math.random() * 8999)}`;
-    const friendly = `${target.city} ${target.niche} Line (${clientName})`;
+  if (hasLine) return false;
+  const operatorPhone = process.env.OPERATOR_PHONE;
+  if (!operatorPhone) {
     log.push(
-      `\u{1F50C} NETWORK INFRASTRUCTURE: Target "${target.niche}" requires virtual line tracking. Provisioning number: ${randomNum}...`,
-      "info"
+      `\u{1F6AB} Cannot provision line for "${target.city} ${target.niche}": OPERATOR_PHONE not set in .env.`,
+      "warn"
     );
-    const created = await saveNumber({
-      id: newId("num"),
-      phoneNumber: randomNum,
-      friendlyName: friendly,
-      forwardTo: realForwardNumber,
-      whisperMessage: `Call from premium ${target.niche} tracking forwarder line.`,
+    await notifyOncePerDay(target.id, "OPERATOR_PHONE_not_set", {
+      type: "system",
+      title: `\u{1F6AB} Cannot provision line for "${target.city} ${target.niche}"`,
+      message: `OPERATOR_PHONE is not set in .env. CallRail needs a destination number (E.164 format like +12145551234) to forward calls to. Without it, the autopilot cannot build sites for this target. Add OPERATOR_PHONE to .env (your cell phone) to unblock site building and revenue.`,
+      metadata: { targetId: target.id, reason: "OPERATOR_PHONE_not_set" }
+    });
+    return true;
+  }
+  log.push(
+    `\u{1F4DE} Provisioning real CallRail line for "${target.city} ${target.niche}" \u2192 ${operatorPhone}...`,
+    "process"
+  );
+  try {
+    const { phoneNumber } = await provisionCallRailTracker({
+      name: `${target.city} ${target.niche} Forwarder`,
+      areaCode: areaCodeForCity(target.city),
+      forwardTo: operatorPhone,
+      whisperMessage: `Call from Rank & Rent ${target.city} ${target.niche} Leads.`,
+      recordCalls: true
+    });
+    const newNum = {
+      id: `num-${Date.now()}`,
+      targetId: target.id,
+      phoneNumber,
+      friendlyName: `${target.city} ${target.niche} Forwarder`,
+      forwardTo: operatorPhone,
+      whisperMessage: `Call from Rank & Rent ${target.city} ${target.niche} Leads.`,
       recordCalls: true,
       isActive: true,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    await saveNumber(newNum);
+    await recordOperatorNotification({
+      type: "invoice_created",
+      title: `\u{1F4DE} Provisioned CallRail line for "${target.city} ${target.niche}"`,
+      message: `Real tracking number: ${phoneNumber}
+Forwarding to: ${operatorPhone}
+Auto-provisioned by autopilot. The next cycle will build the site.`,
+      metadata: { targetId: target.id, phoneNumber, forwardTo: operatorPhone, source: "autopilot" }
     });
-    activeLine = created;
-    log.push(`\u2705 Tracking Line ${randomNum} provisioned.`, "success");
-    return { target, site: null };
+    log.push(
+      `\u{1F4DE} CallRail tracker provisioned: ${phoneNumber}. Next cycle will build site.`,
+      "success"
+    );
+    return true;
+  } catch (err) {
+    log.push(
+      `\u274C CallRail provisioning failed for "${target.city} ${target.niche}": ${err?.message || err}.`,
+      "warn"
+    );
+    return true;
   }
+}
+async function notifyOncePerDay(targetId, key, partial) {
+  const since = Date.now() - 24 * 60 * 60 * 1e3;
+  const notes = await getNotifications();
+  const alreadyNotified = notes.some(
+    (n) => n.metadata?.targetId === targetId && n.metadata?.reason === key && new Date(n.createdAt).getTime() >= since
+  );
+  if (alreadyNotified) return;
+  await recordOperatorNotification({
+    ...partial,
+    metadata: { ...partial.metadata ?? {}, targetId, reason: key }
+  });
+}
+async function tryBuildSite(log) {
+  const targets = await getTargets();
+  const prospects = await getProspects();
+  const sites = await getSites();
+  const numbers = await getNumbers();
+  const target = targets.find((t) => {
+    const hasProspects = prospects.some((p) => p.targetId === t.id);
+    const hasSite = sites.some((s) => s.targetId === t.id);
+    return hasProspects && !hasSite;
+  });
+  if (!target) return null;
+  const activeLine = numbers.find(
+    (n) => n.friendlyName?.toLowerCase().includes(target.city.toLowerCase()) && n.friendlyName?.toLowerCase().includes(target.niche.toLowerCase())
+  );
+  if (!activeLine) return null;
   log.push(
     `\u{1F3D7}\uFE0F AI SITE BUILDER: Compiling SEO-optimized landing page for "${target.niche}" in "${target.city}"...`,
     "info"
   );
-  let site = null;
   try {
     const generated = await generateLandingPage(
       target.niche,
@@ -1650,7 +1742,7 @@ async function tryProvisionLineAndBuildSite(log) {
     generated.targetId = target.id;
     if (process.env.VERCEL_API_KEY) {
       try {
-        const clean = `${target.city.toLowerCase()}-${target.niche.toLowerCase()}-${Date.now().toString().slice(-4)}`.replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+        const cleanName = `${target.city.toLowerCase()}-${target.niche.toLowerCase()}-${Date.now().toString().slice(-4)}`.replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
         const vercelRes = await fetch("https://api.vercel.com/v13/deployments", {
           method: "POST",
           headers: {
@@ -1658,13 +1750,9 @@ async function tryProvisionLineAndBuildSite(log) {
             "Content-Type": "application/json"
           },
           body: JSON.stringify({
-            name: clean,
+            name: cleanName,
             files: [
-              {
-                file: "index.html",
-                data: generated.htmlCode,
-                encoding: "utf-8"
-              }
+              { file: "index.html", data: generated.htmlCode, encoding: "utf-8" }
             ],
             projectSettings: { framework: null }
           })
@@ -1677,38 +1765,53 @@ async function tryProvisionLineAndBuildSite(log) {
           }
         }
       } catch (vErr) {
-        log.push(`\u26A0\uFE0F Vercel deploy failed: ${vErr?.message || vErr}. Falling back.`, "warn");
+        log.push(`\u26A0\uFE0F Vercel deploy failed: ${vErr?.message || vErr}. Site saved without deploy URL.`, "warn");
       }
     }
     await saveSite(generated);
     target.status = "site_created";
     await saveTarget(target);
-    site = generated;
     log.push(
-      `\u{1F389} Landing page generated and deployed${site.deploymentUrl ? " to Vercel" : ""}.`,
+      `\u{1F389} Landing page generated${generated.deploymentUrl ? " and deployed to " + generated.deploymentUrl : ""}.`,
       "success"
     );
-    const siteUrl = site.deploymentUrl || site.domainName || "";
-    const reloadedProspects = await getProspects();
-    const matching = reloadedProspects.filter(
-      (p) => p.targetId === target.id && !p.trialEmailSent && p.pitchStatus !== "Disqualified"
-    );
-    for (const prospect of matching) {
-      try {
-        const email = await generateTrialOfferEmail(prospect, siteUrl, target.niche, target.city);
-        prospect.trialEmailContent = email.emailContent;
-        prospect.trialEmailSent = true;
-        prospect.pitchStatus = "Trial";
-        await saveProspect(prospect);
-        log.push(`\u{1F4E7} Trial offer sent to "${prospect.name}".`, "success");
-      } catch (err) {
-        log.push(`\u26A0\uFE0F Trial email failed for "${prospect.name}": ${err?.message || err}.`, "warn");
-      }
-    }
+    return { target, site: generated };
   } catch (err) {
     log.push(`\u274C Site generation failed: ${err?.message || err}.`, "warn");
+    return null;
   }
-  return { target, site };
+}
+async function trySendTrialEmail(log) {
+  const prospects = await getProspects();
+  const sites = await getSites();
+  const prospect = prospects.find(
+    (p) => !p.trialEmailSent && p.pitchStatus !== "Disqualified" && sites.some((s) => s.targetId === p.targetId)
+  );
+  if (!prospect) return false;
+  const site = sites.find((s) => s.targetId === prospect.targetId);
+  if (!site) return false;
+  const siteUrl = site.deploymentUrl || site.domainName || "";
+  log.push(
+    `\u{1F4E7} Generating trial offer email for "${prospect.name}" \u2192 ${siteUrl}...`,
+    "info"
+  );
+  try {
+    const email = await generateTrialOfferEmail(
+      prospect,
+      siteUrl,
+      prospect.niche,
+      prospect.city
+    );
+    prospect.trialEmailContent = email.emailContent;
+    prospect.trialEmailSent = true;
+    prospect.pitchStatus = "Trial";
+    await saveProspect(prospect);
+    log.push(`\u{1F4E7} Trial offer queued for "${prospect.name}".`, "success");
+    return true;
+  } catch (err) {
+    log.push(`\u274C Trial email failed for "${prospect.name}": ${err?.message || err}.`, "warn");
+    return true;
+  }
 }
 async function tryAutoSubscribe(log) {
   if (!process.env.STRIPE_SECRET_KEY || process.env.STRIPE_SECRET_KEY.includes("mock")) {
@@ -1728,10 +1831,9 @@ async function tryAutoSubscribe(log) {
       return fn.includes(c) || fn.includes(n);
     });
   };
-  const targetReady = targets.find((t) => {
-    const site = siteByTarget[t.id];
-    return !!site && numbersMatching(t).length > 0;
-  });
+  const targetReady = targets.find(
+    (t) => !!siteByTarget[t.id] && numbersMatching(t).length > 0
+  );
   if (!targetReady) return false;
   const billable = prospects.find(
     (p) => p.targetId === targetReady.id && (p.pitchStatus === "Pitched" || p.pitchStatus === "Trial") && p.email && p.email.trim() !== "" && !p.stripeSubscriptionId
@@ -1758,7 +1860,7 @@ async function tryAutoSubscribe(log) {
     if (!result.alreadyHadSubscription) {
       billable.pitchStatus = "Rented";
       const stamp = (/* @__PURE__ */ new Date()).toLocaleString();
-      billable.notes = (billable.notes ? billable.notes + "\n" : "") + `${stamp} \u2014 [Stripe ${result.mode === "live" ? "LIVE" : "mock"}] $${(result.amountDue / 100).toFixed(2)} ${result.currency.toUpperCase()} subscription + invoice created (id=${result.subscriptionId}). Due ${result.dueDate.slice(0, 10)}.`;
+      billable.notes = (billable.notes ? billable.notes + "\n" : "") + `${stamp} \u2014 [Stripe LIVE] $${(result.amountDue / 100).toFixed(2)} ${result.currency.toUpperCase()} subscription + invoice created.`;
     }
     await saveProspect(billable);
     if (!result.alreadyHadSubscription) {
@@ -1766,7 +1868,7 @@ async function tryAutoSubscribe(log) {
       await saveTarget(targetReady);
     }
     log.push(
-      `\u2705 Stripe ${result.mode === "live" ? "LIVE" : "mock"}: Subscription ${result.subscriptionId} activated for "${billable.name}". Invoice ${result.invoiceId} emailed.`,
+      `\u2705 Stripe LIVE: Subscription ${result.subscriptionId} activated for "${billable.name}". Invoice ${result.invoiceId} emailed.`,
       "income"
     );
     log.push(
@@ -1782,39 +1884,10 @@ async function tryAutoSubscribe(log) {
     return true;
   }
 }
-async function trySimulateCall(log) {
-  const numbers = await getNumbers();
-  if (numbers.length === 0) return false;
-  if (Math.random() >= 0.4) return false;
-  const targetLine = numbers[Math.floor(Math.random() * numbers.length)];
-  const callerNum = CALLER_PHONES[Math.floor(Math.random() * CALLER_PHONES.length)];
-  const callerLoc = `${CALLER_LOCATIONS[Math.floor(Math.random() * CALLER_LOCATIONS.length)]}, TX`;
-  const duration = Math.floor(Math.random() * 90) + 20;
-  log.push(
-    `\u{1F4DE} ORGANIC INBOUND: Routing call from ${callerNum} (${callerLoc}) to ${targetLine.phoneNumber}...`,
-    "info"
-  );
-  await saveCall({
-    id: newId("call"),
-    trackingNumberId: targetLine.id,
-    trackingNumber: targetLine.phoneNumber,
-    callerNumber: callerNum,
-    callerLocation: callerLoc,
-    forwardTo: targetLine.forwardTo,
-    durationSeconds: duration,
-    status: "completed",
-    recordingUrl: targetLine.recordCalls ? "https://actions.google.com/sounds/v1/ambiences/morning_birds.ogg" : void 0,
-    dateCreated: (/* @__PURE__ */ new Date()).toISOString()
-  });
-  log.push(
-    `\u{1F399}\uFE0F Whisper forwarded. Call bridged for ${Math.floor(duration / 60)}m ${duration % 60}s. Revenue: +$5.00.`,
-    "income"
-  );
-  return true;
-}
 async function runAutopilotCycle() {
   const start = Date.now();
   const log = makeLogBuffer();
+  isCycleRunning = true;
   let timedOut = false;
   const timeoutHandle = setTimeout(() => {
     timedOut = true;
@@ -1833,57 +1906,53 @@ async function runAutopilotCycle() {
         finishedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
     }
-    if (timedOut) {
-      return {
-        ranAction: false,
-        action: "skipped_timeout",
-        summary: "Cycle timed out before any action.",
-        logs: log.logs,
-        durationMs: Date.now() - start,
-        finishedAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
-    }
+    if (timedOut) return timeoutResult(log, start);
     log.push("\u26A1 Starting Autopilot pipeline analysis...", "process");
     const newTarget = await tryAddTarget(log);
     if (newTarget) {
-      return finish(log, start, "add_target", `Added target ${newTarget.niche}/${newTarget.city}.`);
+      return finish(log, start, "add_target", `Added ${newTarget.niche}/${newTarget.city}.`);
     }
     if (timedOut) return timeoutResult(log, start);
-    const scraped = await tryScrapeAndPitch(log, settings.isAutoPitchOn);
+    const scraped = await tryScrapeForTarget(log);
     if (scraped) {
       return finish(
         log,
         start,
-        "scrape_and_pitch",
-        `Scraped + pitched for ${scraped.target.niche}/${scraped.target.city}.`
+        "scrape_target",
+        `Scraped ${scraped.newLeadCount} fresh leads for ${scraped.target.niche}/${scraped.target.city}.`
       );
     }
     if (timedOut) return timeoutResult(log, start);
-    if (await tryBatchPitch(log, settings.isAutoPitchOn)) {
-      return finish(log, start, "batch_pitch", "Batch-pitched all Scraped prospects.");
+    if (await tryCreateStripeCustomerOne(log)) {
+      return finish(log, start, "create_stripe_customer", "Created Stripe customer for one verified lead.");
     }
     if (timedOut) return timeoutResult(log, start);
-    if (await trySinglePitch(log)) {
-      return finish(log, start, "single_pitch", "Pitched a stranded prospect.");
+    if (await tryPitchOne(log)) {
+      return finish(log, start, "pitch_lead", "Pitched one prospect.");
     }
     if (timedOut) return timeoutResult(log, start);
-    const built = await tryProvisionLineAndBuildSite(log);
+    if (await tryProvisionTrackingLine(log)) {
+      return finish(log, start, "provision_line", "CallRail line provisioning step ran.");
+    }
+    if (timedOut) return timeoutResult(log, start);
+    const built = await tryBuildSite(log);
     if (built) {
       return finish(
         log,
         start,
-        built.site ? "build_site_and_trial_email" : "provision_line_then_build_site",
-        built.site ? `Built site ${built.site.domainName} for ${built.target.niche}/${built.target.city}.` : `Provisioned line for ${built.target.niche}/${built.target.city}.`
+        "build_site",
+        `Built site ${built.site.domainName} for ${built.target.niche}/${built.target.city}.`
       );
+    }
+    if (timedOut) return timeoutResult(log, start);
+    if (await trySendTrialEmail(log)) {
+      return finish(log, start, "send_trial_email", "Sent one trial email.");
     }
     if (timedOut) return timeoutResult(log, start);
     if (settings.isAutoSubscribeOn && await tryAutoSubscribe(log)) {
       return finish(log, start, "auto_subscribe", "Issued a Stripe auto-subscription.");
     }
     if (timedOut) return timeoutResult(log, start);
-    if (await trySimulateCall(log)) {
-      return finish(log, start, "simulate_call", "Routed a simulated consumer call.");
-    }
     log.push("\u{1F9D8} Portfolio audit complete. No actionable targets this tick.", "info");
     return finish(log, start, "idle_scan", "No action \u2014 idle scan.");
   } catch (err) {
@@ -1898,6 +1967,7 @@ async function runAutopilotCycle() {
     };
   } finally {
     clearTimeout(timeoutHandle);
+    isCycleRunning = false;
   }
 }
 function finish(log, start, action, summary) {
@@ -1922,18 +1992,22 @@ function timeoutResult(log, start) {
 }
 var bootTime = Date.now();
 var lastCycle = null;
+var isCycleRunning = false;
 function recordCycleResult(result) {
   lastCycle = result;
+  isCycleRunning = false;
 }
 async function getAutopilotStatus(intervalMs) {
   const settings = await getSettings();
+  const activeLastCycle = settings.isAutopilotOn && lastCycle?.action === "skipped_off" ? null : lastCycle;
   return {
     isAutopilotOn: settings.isAutopilotOn,
     isAutoPitchOn: settings.isAutoPitchOn,
     isAutoSubscribeOn: settings.isAutoSubscribeOn,
     backend: (process.env.DB_TYPE || "json").toLowerCase(),
-    lastCycle,
-    nextRunEstimateMs: lastCycle ? Math.max(0, lastCycle.finishedAt ? intervalMs - (Date.now() - new Date(lastCycle.finishedAt).getTime()) : 0) : null,
+    lastCycle: activeLastCycle,
+    isCycleRunning,
+    nextRunEstimateMs: activeLastCycle ? Math.max(0, activeLastCycle.finishedAt ? intervalMs - (Date.now() - new Date(activeLastCycle.finishedAt).getTime()) : 0) : null,
     uptimeMs: Date.now() - bootTime,
     startedAt: new Date(bootTime).toISOString()
   };
@@ -2343,65 +2417,6 @@ Email-copy queued to ${OPERATOR_EMAIL}.`;
 
 // server.ts
 import_dotenv2.default.config();
-var isCallRailEnabled = !!process.env.CALLRAIL_API_KEY;
-async function callCallRailApi(method, params = {}, httpMethod = "GET") {
-  const apiKey = process.env.CALLRAIL_API_KEY;
-  if (!apiKey) throw new Error("CallRail API key is not configured.");
-  const baseUrl = "https://api.callrail.com/v3";
-  let url = `${baseUrl}${method}`;
-  const options = {
-    method: httpMethod,
-    headers: {
-      Authorization: `Token token=${apiKey}`,
-      "Content-Type": "application/json"
-    }
-  };
-  if (httpMethod === "GET") {
-    const qs = new URLSearchParams(params).toString();
-    if (qs) url += `?${qs}`;
-  } else {
-    options.body = JSON.stringify(params);
-  }
-  const response = await fetch(url, options);
-  if (!response.ok) {
-    let errorDetail = "";
-    try {
-      const j = await response.json();
-      errorDetail = `: ${JSON.stringify(j)}`;
-    } catch {
-      try {
-        errorDetail = `: ${await response.text()}`;
-      } catch {
-      }
-    }
-    throw new Error(`CallRail API request failed: ${response.statusText} (${response.status})${errorDetail}`);
-  }
-  return response.json();
-}
-var cachedAccountId = null;
-var cachedCompanyId = null;
-async function getCallRailAccountAndCompany() {
-  if (cachedAccountId && cachedCompanyId) {
-    return { accountId: cachedAccountId, companyId: cachedCompanyId };
-  }
-  const accountsRes = await callCallRailApi("/a.json", {}, "GET");
-  let accounts = [];
-  if (Array.isArray(accountsRes)) accounts = accountsRes;
-  else if (Array.isArray(accountsRes.accounts)) accounts = accountsRes.accounts;
-  else if (accountsRes.data && Array.isArray(accountsRes.data)) accounts = accountsRes.data;
-  if (accounts.length === 0) throw new Error("No accounts found in your CallRail profile.");
-  const accountId = accounts[0].id;
-  const companiesRes = await callCallRailApi(`/a/${accountId}/companies.json`, {}, "GET");
-  let companies = [];
-  if (Array.isArray(companiesRes)) companies = companiesRes;
-  else if (Array.isArray(companiesRes.companies)) companies = companiesRes.companies;
-  else if (companiesRes.data && Array.isArray(companiesRes.data)) companies = companiesRes.data;
-  if (companies.length === 0) throw new Error("No companies found in your CallRail profile.");
-  const companyId = companies[0].id;
-  cachedAccountId = String(accountId);
-  cachedCompanyId = String(companyId);
-  return { accountId: cachedAccountId, companyId: cachedCompanyId };
-}
 async function hasRecentNotification2(prospectId, type, windowMs) {
   const cutoff = Date.now() - windowMs;
   const notes = await getNotifications();
@@ -2411,7 +2426,12 @@ async function hasRecentNotification2(prospectId, type, windowMs) {
 }
 function buildApp() {
   const app = (0, import_express.default)();
-  app.use(import_express.default.json());
+  app.use(import_express.default.json({
+    limit: "1mb",
+    verify: (req, _res, buf) => {
+      req.rawBody = Buffer.from(buf);
+    }
+  }));
   app.use(import_express.default.urlencoded({ extended: false }));
   app.use((req, res, next) => {
     console.log(`[${(/* @__PURE__ */ new Date()).toISOString()}] ${req.method} ${req.url}`);
@@ -2556,28 +2576,18 @@ function buildApp() {
     }
     try {
       let finalNumber = phoneNumber;
-      if (isCallRailEnabled) {
+      if (isCallRailEnabled()) {
         let areaCode = "214";
         const m = phoneNumber.replace(/\D/g, "").match(/^1?([0-9]{3})/);
         if (m) areaCode = m[1];
-        const { accountId, companyId } = await getCallRailAccountAndCompany();
-        const cleanForwardTo = forwardTo.replace(/\D/g, "");
-        const formattedForwardTo = cleanForwardTo.length === 10 ? `+1${cleanForwardTo}` : cleanForwardTo.length === 11 && cleanForwardTo.startsWith("1") ? `+${cleanForwardTo}` : `+${cleanForwardTo}`;
-        const trackerRes = await callCallRailApi(`/a/${accountId}/trackers.json`, {
+        const { phoneNumber: realNumber } = await provisionCallRailTracker({
           name: friendlyName || `${phoneNumber} Forwarder`,
-          company_id: companyId,
-          type: "source",
-          source: { type: "offline" },
-          tracking_number: { area_code: areaCode },
-          call_flow: {
-            type: "basic",
-            recording_enabled: !!recordCalls,
-            destination_number: formattedForwardTo
-          }
-        }, "POST");
-        const tracker = trackerRes?.tracker ?? trackerRes;
-        const t = tracker?.phone_number || tracker?.tracking_phone_number || (Array.isArray(tracker?.tracking_numbers) ? tracker.tracking_numbers[0] : null);
-        if (t) finalNumber = t;
+          areaCode,
+          forwardTo,
+          whisperMessage,
+          recordCalls: !!recordCalls
+        });
+        finalNumber = realNumber;
       }
       const newNum = {
         id: `num-${Date.now()}`,
@@ -2607,37 +2617,6 @@ function buildApp() {
   app.get("/api/calls", async (_req, res) => {
     try {
       res.json(await getCalls());
-    } catch (err) {
-      res.status(500).json({ error: err.message });
-    }
-  });
-  app.post("/api/calls/simulate", async (req, res) => {
-    const { trackingNumberId, callerNumber, callerLocation, durationSeconds, status } = req.body;
-    if (!trackingNumberId) {
-      res.status(400).json({ error: "trackingNumberId is required." });
-      return;
-    }
-    const numbers = await getNumbers();
-    const line = numbers.find((n) => n.id === trackingNumberId);
-    if (!line) {
-      res.status(404).json({ error: "Tracking number line not found." });
-      return;
-    }
-    try {
-      const newCall = {
-        id: `call-${Date.now()}`,
-        trackingNumberId,
-        trackingNumber: line.phoneNumber,
-        callerNumber: callerNumber || "+1 (214) 732-0202",
-        callerLocation: callerLocation || "Dallas, TX",
-        forwardTo: line.forwardTo,
-        durationSeconds: durationSeconds !== void 0 ? Number(durationSeconds) : Math.floor(Math.random() * 120) + 15,
-        status: status || "completed",
-        recordingUrl: line.recordCalls ? "https://actions.google.com/sounds/v1/ambiences/morning_birds.ogg" : void 0,
-        dateCreated: (/* @__PURE__ */ new Date()).toISOString()
-      };
-      await saveCall(newCall);
-      res.json(newCall);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -2693,7 +2672,7 @@ function buildApp() {
             }
           }
         } catch (vErr) {
-          console.error("Vercel deployment failed, falling back to mock domain:", vErr.message || vErr);
+          console.error("Vercel deployment failed, using generated domain name:", vErr.message || vErr);
         }
       }
       await saveSite(site);
@@ -2759,8 +2738,9 @@ function buildApp() {
         return;
       }
       if (!isStripeLive()) {
-        const mockUrl = `${process.env.APP_URL || "http://localhost:3000"}/?status=success&mock=true&prospectId=${prospectId}&siteId=${siteId}`;
-        res.json({ url: mockUrl });
+        res.status(503).json({
+          error: "STRIPE_SECRET_KEY is not configured (or still set to the mock placeholder). Set a real Stripe test/live key in your .env to enable Checkout. See https://dashboard.stripe.com/apikeys to create one."
+        });
         return;
       }
       const session = await stripe.checkout.sessions.create({
@@ -2783,24 +2763,6 @@ function buildApp() {
         metadata: { siteId, prospectId }
       });
       res.json({ url: session.url });
-    } catch (err) {
-      res.status(500).json({ error: err.message });
-    }
-  });
-  app.post("/api/billing/mock-confirm", async (req, res) => {
-    const { prospectId } = req.body;
-    try {
-      const prospects = await getProspects();
-      const prospect = prospects.find((p) => p.id === prospectId);
-      if (prospect) {
-        prospect.pitchStatus = "Rented";
-        prospect.notes = (prospect.notes || "") + `
-[Mock Billing] Rented subscription activated via UI checkout simulation on ${(/* @__PURE__ */ new Date()).toLocaleDateString()}.`;
-        await saveProspect(prospect);
-        res.json({ success: true, prospect });
-      } else {
-        res.status(404).json({ error: "Prospect not found." });
-      }
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -2848,7 +2810,7 @@ function buildApp() {
       if (!result.alreadyHadSubscription) {
         prospect.pitchStatus = "Rented";
         const stamp = (/* @__PURE__ */ new Date()).toLocaleString();
-        prospect.notes = (prospect.notes ? prospect.notes + "\n" : "") + `${stamp} \u2014 [Stripe ${result.mode === "live" ? "LIVE" : "mock"}] $${(result.amountDue / 100).toFixed(2)} ${result.currency.toUpperCase()} subscription + invoice created.`;
+        prospect.notes = (prospect.notes ? prospect.notes + "\n" : "") + `${stamp} \u2014 [Stripe LIVE] $${(result.amountDue / 100).toFixed(2)} ${result.currency.toUpperCase()} subscription + invoice created.`;
       }
       await saveProspect(prospect);
       if (!result.alreadyHadSubscription) {
@@ -2859,18 +2821,18 @@ function buildApp() {
           await saveTarget(target);
         }
       }
-      const dispatchFailed = result.mode === "live" && !!result.sendInvoiceFailed;
+      const dispatchFailed = !!result.sendInvoiceFailed;
       const note = {
         id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         type: dispatchFailed ? "subscription_failed" : result.alreadyHadSubscription ? "invoice_created" : "subscription_activated",
-        title: dispatchFailed ? `\u26A0\uFE0F Invoice NOT emailed to ${prospect.name}` : result.alreadyHadSubscription ? `Existing subscription confirmed for ${prospect.name}` : result.mode === "live" ? `\u2705 Stripe subscription created for ${prospect.name}` : `\u{1F7E6} (Mock) Subscription created for ${prospect.name}`,
+        title: dispatchFailed ? `\u26A0\uFE0F Invoice NOT emailed to ${prospect.name}` : result.alreadyHadSubscription ? `Existing subscription confirmed for ${prospect.name}` : `\u2705 Stripe subscription created for ${prospect.name}`,
         message: `Customer: ${result.customerEmail}
 Subscription: ${result.subscriptionId}
 Invoice: ${result.invoiceId}
 Amount: $${(result.amountDue / 100).toFixed(2)} ${result.currency.toUpperCase()}
 Due: ${result.dueDate.slice(0, 10)}
 ` + (result.invoiceUrl ? `Hosted: ${result.invoiceUrl}
-` : "") + (result.mode === "live" ? `Operator copy queued to ${OPERATOR_EMAIL}.` : "(Mock mode.)"),
+` : "") + `Operator copy queued to ${OPERATOR_EMAIL}.`,
         metadata: {
           prospectId: prospect.id,
           targetId: prospect.targetId,
@@ -3007,10 +2969,14 @@ Due: ${result.dueDate.slice(0, 10)}
     const { customer_number, tracking_phone_number, duration, answered, recording_url, start_time, customer_city, customer_state } = req.body;
     const signature = req.headers["x-callrail-signature"];
     const signingKey = process.env.CALLRAIL_SIGNING_KEY;
-    if (signingKey && signature) {
-      const calc = import_crypto.default.createHmac("sha1", signingKey).update(JSON.stringify(req.body)).digest("base64");
-      if (calc !== signature) {
-        res.status(401).json({ error: "Invalid signature" });
+    if (signingKey) {
+      const raw = req.rawBody;
+      if (!raw) {
+        res.status(400).json({ error: "Raw body missing for signature verification." });
+        return;
+      }
+      if (!signature || !verifyCallRailSignature(raw.toString(), signature, signingKey)) {
+        res.status(401).json({ error: "Invalid signature." });
         return;
       }
     }
@@ -3071,7 +3037,6 @@ Due: ${result.dueDate.slice(0, 10)}
       const prospects = await getProspects();
       const candidates = prospects.filter((p) => {
         if (!p.stripeSubscriptionId) return false;
-        if (p.subscriptionMode !== "live") return false;
         if (p.stripeSubscriptionStatus !== "active") return false;
         if (!p.subscriptionNextDueDate) return false;
         if (new Date(p.subscriptionNextDueDate).getTime() > now) return false;
@@ -3243,19 +3208,14 @@ async function startServer() {
         );
       }, Number(process.env.STRIPE_RECONCILE_INTERVAL_MS) || 30 * 60 * 1e3);
     }
-    if (isCallRailEnabled) {
+    if (isCallRailEnabled()) {
+      const webhookUrl = `${process.env.APP_URL || "http://localhost:3000"}/api/webhooks/callrail`;
+      console.log(`[CallRail] Registering webhook URL: ${webhookUrl}`);
       try {
-        const { accountId, companyId } = await getCallRailAccountAndCompany();
-        const webhookUrl = `${process.env.APP_URL || "http://localhost:3000"}/api/webhooks/callrail`;
-        console.log(`[CallRail] Registering webhook URL: ${webhookUrl}`);
-        await callCallRailApi(`/a/${accountId}/integrations.json`, {
-          type: "Webhooks",
-          company_id: companyId,
-          config: { post_call_webhook: [webhookUrl] }
-        }, "POST");
+        await registerCallRailWebhook({ url: webhookUrl });
         console.log(`[CallRail] Webhook URL registered.`);
       } catch (err) {
-        console.warn(`[CallRail] Webhook registration failed (usually already registered):`, err.message);
+        console.warn(`[CallRail] Webhook registration failed (usually already registered):`, err.message || err);
       }
     }
   });

@@ -20,7 +20,6 @@ import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
-import crypto from 'crypto';
 
 dotenv.config();
 
@@ -72,78 +71,21 @@ import {
   recordCycleResult,
 } from './server/autopilot';
 import { handleStripeEvent } from './server/stripe-webhooks';
+import {
+  isCallRailEnabled,
+  provisionCallRailTracker,
+  registerCallRailWebhook,
+  verifyCallRailSignature,
+} from './server/callrail';
 
-import { NicheCityTarget, CallLog, TrackingNumber, ScrapedLead, OperatorNotification } from './src/types';
+import { NicheCityTarget, TrackingNumber, ScrapedLead, OperatorNotification } from './src/types';
 
-// ----------------------------------------------------------------
-// CallRail helpers (unchanged from previous server.ts)
-// ----------------------------------------------------------------
-
-const isCallRailEnabled = !!process.env.CALLRAIL_API_KEY;
-
-async function callCallRailApi(
-  method: string,
-  params: Record<string, any> = {},
-  httpMethod: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET',
-): Promise<any> {
-  const apiKey = process.env.CALLRAIL_API_KEY;
-  if (!apiKey) throw new Error('CallRail API key is not configured.');
-  const baseUrl = 'https://api.callrail.com/v3';
-  let url = `${baseUrl}${method}`;
-  const options: RequestInit = {
-    method: httpMethod,
-    headers: {
-      Authorization: `Token token=${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-  };
-  if (httpMethod === 'GET') {
-    const qs = new URLSearchParams(params).toString();
-    if (qs) url += `?${qs}`;
-  } else {
-    options.body = JSON.stringify(params);
-  }
-  const response = await fetch(url, options);
-  if (!response.ok) {
-    let errorDetail = '';
-    try {
-      const j = await response.json();
-      errorDetail = `: ${JSON.stringify(j)}`;
-    } catch {
-      try {
-        errorDetail = `: ${await response.text()}`;
-      } catch {}
-    }
-    throw new Error(`CallRail API request failed: ${response.statusText} (${response.status})${errorDetail}`);
-  }
-  return response.json();
-}
-
-let cachedAccountId: string | null = null;
-let cachedCompanyId: string | null = null;
-
-async function getCallRailAccountAndCompany(): Promise<{ accountId: string; companyId: string }> {
-  if (cachedAccountId && cachedCompanyId) {
-    return { accountId: cachedAccountId, companyId: cachedCompanyId };
-  }
-  const accountsRes = await callCallRailApi('/a.json', {}, 'GET');
-  let accounts: any[] = [];
-  if (Array.isArray(accountsRes)) accounts = accountsRes;
-  else if (Array.isArray(accountsRes.accounts)) accounts = accountsRes.accounts;
-  else if (accountsRes.data && Array.isArray(accountsRes.data)) accounts = accountsRes.data;
-  if (accounts.length === 0) throw new Error('No accounts found in your CallRail profile.');
-  const accountId = accounts[0].id;
-  const companiesRes = await callCallRailApi(`/a/${accountId}/companies.json`, {}, 'GET');
-  let companies: any[] = [];
-  if (Array.isArray(companiesRes)) companies = companiesRes;
-  else if (Array.isArray(companiesRes.companies)) companies = companiesRes.companies;
-  else if (companiesRes.data && Array.isArray(companiesRes.data)) companies = companiesRes.data;
-  if (companies.length === 0) throw new Error('No companies found in your CallRail profile.');
-  const companyId = companies[0].id;
-  cachedAccountId = String(accountId);
-  cachedCompanyId = String(companyId);
-  return { accountId: cachedAccountId, companyId: cachedCompanyId };
-}
+// CallRail helpers (callCallRailApi, getCallRailAccountAndCompany,
+// provisionCallRailTracker, registerCallRailWebhook,
+// verifyCallRailSignature) all live in `./server/callrail` so both
+// server.ts (manual /api/numbers + webhook registration) and
+// server/autopilot.ts (auto-provisioning in the decision loop) share
+// one client.
 
 // ----------------------------------------------------------------
 // Shared dedup helper for transient event bursts
@@ -173,8 +115,15 @@ async function hasRecentNotification(
 export function buildApp(): express.Express {
   const app = express();
 
-  // JSON parser
-  app.use(express.json());
+  // JSON parser. The `verify` callback captures the raw bytes of every
+  // incoming request so webhook signature verifiers (Stripe, CallRail)
+  // can check against the actual wire payload — NOT against
+  // JSON.stringify(req.body), which can have a different key order /
+  // whitespace than the bytes the sender hashed.
+  app.use(express.json({
+    limit: '1mb',
+    verify: (req: any, _res, buf) => { req.rawBody = Buffer.from(buf); },
+  }));
   // URL-encoded parser (required for Twilio webhooks)
   app.use(express.urlencoded({ extended: false }));
 
@@ -292,32 +241,18 @@ export function buildApp(): express.Express {
     }
     try {
       let finalNumber = phoneNumber;
-      if (isCallRailEnabled) {
+      if (isCallRailEnabled()) {
         let areaCode = '214';
         const m = phoneNumber.replace(/\D/g, '').match(/^1?([0-9]{3})/);
         if (m) areaCode = m[1];
-        const { accountId, companyId } = await getCallRailAccountAndCompany();
-        const cleanForwardTo = forwardTo.replace(/\D/g, '');
-        const formattedForwardTo =
-          cleanForwardTo.length === 10 ? `+1${cleanForwardTo}` :
-          cleanForwardTo.length === 11 && cleanForwardTo.startsWith('1') ? `+${cleanForwardTo}` :
-          `+${cleanForwardTo}`;
-        const trackerRes = await callCallRailApi(`/a/${accountId}/trackers.json`, {
+        const { phoneNumber: realNumber } = await provisionCallRailTracker({
           name: friendlyName || `${phoneNumber} Forwarder`,
-          company_id: companyId,
-          type: 'source',
-          source: { type: 'offline' },
-          tracking_number: { area_code: areaCode },
-          call_flow: {
-            type: 'basic',
-            recording_enabled: !!recordCalls,
-            destination_number: formattedForwardTo,
-          },
-        }, 'POST');
-        const tracker = trackerRes?.tracker ?? trackerRes;
-        const t = tracker?.phone_number || tracker?.tracking_phone_number
-          || (Array.isArray(tracker?.tracking_numbers) ? tracker.tracking_numbers[0] : null);
-        if (t) finalNumber = t;
+          areaCode,
+          forwardTo,
+          whisperMessage,
+          recordCalls: !!recordCalls,
+        });
+        finalNumber = realNumber;
       }
       const newNum: TrackingNumber = {
         id: `num-${Date.now()}`,
@@ -346,33 +281,6 @@ export function buildApp(): express.Express {
     try { res.json(await getCalls()); }
     catch (err: any) { res.status(500).json({ error: err.message }); }
   });
-  app.post('/api/calls/simulate', async (req, res) => {
-    const { trackingNumberId, callerNumber, callerLocation, durationSeconds, status } = req.body;
-    if (!trackingNumberId) {
-      res.status(400).json({ error: 'trackingNumberId is required.' });
-      return;
-    }
-    const numbers = await getNumbers();
-    const line = numbers.find((n) => n.id === trackingNumberId);
-    if (!line) { res.status(404).json({ error: 'Tracking number line not found.' }); return; }
-    try {
-      const newCall: CallLog = {
-        id: `call-${Date.now()}`,
-        trackingNumberId,
-        trackingNumber: line.phoneNumber,
-        callerNumber: callerNumber || '+1 (214) 732-0202',
-        callerLocation: callerLocation || 'Dallas, TX',
-        forwardTo: line.forwardTo,
-        durationSeconds: durationSeconds !== undefined ? Number(durationSeconds) : Math.floor(Math.random() * 120) + 15,
-        status: status || 'completed',
-        recordingUrl: line.recordCalls ? 'https://actions.google.com/sounds/v1/ambiences/morning_birds.ogg' : undefined,
-        dateCreated: new Date().toISOString(),
-      };
-      await saveCall(newCall);
-      res.json(newCall);
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-
   // ----- Sites -----
   app.get('/api/sites', async (_req, res) => {
     try { res.json(await getSites()); }
@@ -417,7 +325,7 @@ export function buildApp(): express.Express {
             }
           }
         } catch (vErr: any) {
-          console.error('Vercel deployment failed, falling back to mock domain:', vErr.message || vErr);
+          console.error('Vercel deployment failed, using generated domain name:', vErr.message || vErr);
         }
       }
       await saveSite(site);
@@ -471,8 +379,11 @@ export function buildApp(): express.Express {
       const prospect = prospects.find((p) => p.id === prospectId);
       if (!site || !prospect) { res.status(404).json({ error: 'Site or Prospect not found.' }); return; }
       if (!isStripeLive()) {
-        const mockUrl = `${process.env.APP_URL || 'http://localhost:3000'}/?status=success&mock=true&prospectId=${prospectId}&siteId=${siteId}`;
-        res.json({ url: mockUrl });
+        res.status(503).json({
+          error: 'STRIPE_SECRET_KEY is not configured (or still set to the mock placeholder). ' +
+            'Set a real Stripe test/live key in your .env to enable Checkout. ' +
+            'See https://dashboard.stripe.com/apikeys to create one.',
+        });
         return;
       }
       const session = await stripe.checkout.sessions.create({
@@ -495,22 +406,6 @@ export function buildApp(): express.Express {
         metadata: { siteId, prospectId },
       });
       res.json({ url: session.url });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-
-  app.post('/api/billing/mock-confirm', async (req, res) => {
-    const { prospectId } = req.body;
-    try {
-      const prospects = await getProspects();
-      const prospect = prospects.find((p) => p.id === prospectId);
-      if (prospect) {
-        prospect.pitchStatus = 'Rented';
-        prospect.notes = (prospect.notes || '') + `\n[Mock Billing] Rented subscription activated via UI checkout simulation on ${new Date().toLocaleDateString()}.`;
-        await saveProspect(prospect);
-        res.json({ success: true, prospect });
-      } else {
-        res.status(404).json({ error: 'Prospect not found.' });
-      }
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
@@ -552,7 +447,7 @@ export function buildApp(): express.Express {
         prospect.pitchStatus = 'Rented';
         const stamp = new Date().toLocaleString();
         prospect.notes = (prospect.notes ? prospect.notes + '\n' : '') +
-          `${stamp} — [Stripe ${result.mode === 'live' ? 'LIVE' : 'mock'}] $${(result.amountDue/100).toFixed(2)} ${result.currency.toUpperCase()} subscription + invoice created.`;
+          `${stamp} — [Stripe LIVE] $${(result.amountDue/100).toFixed(2)} ${result.currency.toUpperCase()} subscription + invoice created.`;
       }
       await saveProspect(prospect);
       if (!result.alreadyHadSubscription) {
@@ -560,7 +455,7 @@ export function buildApp(): express.Express {
         const target = targets.find((t) => t.id === prospect.targetId);
         if (target) { target.status = 'rented'; await saveTarget(target); }
       }
-      const dispatchFailed = result.mode === 'live' && !!result.sendInvoiceFailed;
+      const dispatchFailed = !!result.sendInvoiceFailed;
       const note: OperatorNotification = {
         id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         type: dispatchFailed ? 'subscription_failed'
@@ -569,9 +464,7 @@ export function buildApp(): express.Express {
           ? `⚠️ Invoice NOT emailed to ${prospect.name}`
           : (result.alreadyHadSubscription
               ? `Existing subscription confirmed for ${prospect.name}`
-              : (result.mode === 'live'
-                  ? `✅ Stripe subscription created for ${prospect.name}`
-                  : `🟦 (Mock) Subscription created for ${prospect.name}`)),
+              : `✅ Stripe subscription created for ${prospect.name}`),
         message:
           `Customer: ${result.customerEmail}\n` +
           `Subscription: ${result.subscriptionId}\n` +
@@ -579,7 +472,7 @@ export function buildApp(): express.Express {
           `Amount: $${(result.amountDue/100).toFixed(2)} ${result.currency.toUpperCase()}\n` +
           `Due: ${result.dueDate.slice(0,10)}\n` +
           (result.invoiceUrl ? `Hosted: ${result.invoiceUrl}\n` : '') +
-          (result.mode === 'live' ? `Operator copy queued to ${OPERATOR_EMAIL}.` : '(Mock mode.)'),
+          `Operator copy queued to ${OPERATOR_EMAIL}.`,
         metadata: {
           prospectId: prospect.id, targetId: prospect.targetId, siteId: site.id,
           stripeCustomerId: result.customerId, stripeSubscriptionId: result.subscriptionId,
@@ -713,9 +606,18 @@ export function buildApp(): express.Express {
     const { customer_number, tracking_phone_number, duration, answered, recording_url, start_time, customer_city, customer_state } = req.body;
     const signature = req.headers['x-callrail-signature'];
     const signingKey = process.env.CALLRAIL_SIGNING_KEY;
-    if (signingKey && signature) {
-      const calc = crypto.createHmac('sha1', signingKey).update(JSON.stringify(req.body)).digest('base64');
-      if (calc !== signature) { res.status(401).json({ error: 'Invalid signature' }); return; }
+    if (signingKey) {
+      // Fail closed: signing key is configured, so we MUST have the raw
+      // body that the global express.json() verify hook captures.
+      const raw = (req as any).rawBody as Buffer | undefined;
+      if (!raw) {
+        res.status(400).json({ error: 'Raw body missing for signature verification.' });
+        return;
+      }
+      if (!signature || !verifyCallRailSignature(raw.toString(), signature as string, signingKey)) {
+        res.status(401).json({ error: 'Invalid signature.' });
+        return;
+      }
     }
     const numbers = await getNumbers();
     const cleanCallRailNum = (tracking_phone_number || '').replace(/[^\d+]/g, '');
@@ -782,7 +684,8 @@ export function buildApp(): express.Express {
       const prospects = await getProspects();
       const candidates = prospects.filter((p) => {
         if (!p.stripeSubscriptionId) return false;
-        if (p.subscriptionMode !== 'live') return false;
+        // Every persisted subscription is 'live' since the app no longer
+        // supports mock Stripe mode — no need to check the mode here.
         if (p.stripeSubscriptionStatus !== 'active') return false;
         if (!p.subscriptionNextDueDate) return false;
         if (new Date(p.subscriptionNextDueDate).getTime() > now) return false;
@@ -976,19 +879,14 @@ async function startServer() {
     }
 
     // CallRail webhook registration (only on long-lived deployments).
-    if (isCallRailEnabled) {
+    if (isCallRailEnabled()) {
+      const webhookUrl = `${process.env.APP_URL || 'http://localhost:3000'}/api/webhooks/callrail`;
+      console.log(`[CallRail] Registering webhook URL: ${webhookUrl}`);
       try {
-        const { accountId, companyId } = await getCallRailAccountAndCompany();
-        const webhookUrl = `${process.env.APP_URL || 'http://localhost:3000'}/api/webhooks/callrail`;
-        console.log(`[CallRail] Registering webhook URL: ${webhookUrl}`);
-        await callCallRailApi(`/a/${accountId}/integrations.json`, {
-          type: 'Webhooks',
-          company_id: companyId,
-          config: { post_call_webhook: [webhookUrl] },
-        }, 'POST');
+        await registerCallRailWebhook({ url: webhookUrl });
         console.log(`[CallRail] Webhook URL registered.`);
       } catch (err: any) {
-        console.warn(`[CallRail] Webhook registration failed (usually already registered):`, err.message);
+        console.warn(`[CallRail] Webhook registration failed (usually already registered):`, err.message || err);
       }
     }
   });

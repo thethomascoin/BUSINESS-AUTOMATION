@@ -55,30 +55,13 @@ export default function App() {
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
     const status = urlParams.get('status');
-    const mock = urlParams.get('mock');
     const prospectId = urlParams.get('prospectId');
     const siteId = urlParams.get('siteId');
 
     if (status === 'success') {
-      if (mock === 'true' && prospectId && siteId) {
-        fetch('/api/billing/mock-confirm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prospectId, siteId })
-        })
-        .then(res => res.json())
-        .then(data => {
-          if (data.success) {
-            alert(`🎉 Lease Rent subscription activated successfully (Simulated checkout complete!).`);
-            window.history.replaceState({}, document.title, window.location.pathname);
-            fetchAllData();
-          }
-        });
-      } else {
-        alert(`🎉 Subscription rent processed successfully! Check Stripe invoicing dashboard for status.`);
-        window.history.replaceState({}, document.title, window.location.pathname);
-        fetchAllData();
-      }
+      alert(`🎉 Subscription rent processed successfully! Check Stripe invoicing dashboard for status.`);
+      window.history.replaceState({}, document.title, window.location.pathname);
+      fetchAllData();
     } else if (status === 'cancel') {
       alert(`❌ Subscription rent checkout was cancelled.`);
       window.history.replaceState({}, document.title, window.location.pathname);
@@ -238,22 +221,6 @@ export default function App() {
     }
   };
 
-  const handleSimulateCall = async (trackingNumberId: string, callerNumber?: string, callerLocation?: string, status?: CallLog['status']) => {
-    try {
-      const res = await fetch('/api/calls/simulate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trackingNumberId, callerNumber, callerLocation, status })
-      });
-      if (res.ok) {
-        const newCall = await res.json();
-        setCalls(prev => [newCall, ...prev]);
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
   const handleGenerateSite = async (targetId: string, trackingNumberId: string): Promise<any> => {
     setLoadingSite(true);
     setApiError(null);
@@ -357,23 +324,29 @@ export default function App() {
                 <p className="text-xs text-slate-300 leading-relaxed mt-0.5">
                   {apiError}
                 </p>
-                {(/\b(openrouter|groq|gemini|quota|rate[\s-]?limit|forbidden|api[\s_-]?key|apikey|authentication|invalid[\s_-]?(api[\s_-]?)?key|credentials?|unauthorized|insufficient[\s_-]?credit)\b/i.test(apiError) || /(?<!\d)(401|429)(?!\d)/.test(apiError)) && (
+                {/\b(econnrefused|enotfound|fetch failed|failed to fetch|connection refused|model.{0,30}(not found|does not exist|unknown model)|no such model|timed?\s?out|abort|etimedout|local\s?llm|local\s?model|llm.{0,10}not\s?set|http\s?(404|422|500|502|503|504))\b/i.test(apiError) && (
                   <div className="text-[11px] text-amber-400/95 leading-relaxed mt-2 bg-amber-500/5 px-3.5 py-2.5 rounded-xl border border-amber-500/10 space-y-1.5">
                     <div>
-                      💡 <strong>Get Free Backup Keys:</strong> You can configure your own free backup API keys in your <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">.env</code> file.
+                      💡 <strong>Start your local LLM:</strong> the app talks to a local model via an OpenAI-compatible endpoint. Configure it in your <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">.env</code> file.
                     </div>
                     <ol className="list-decimal pl-5 space-y-1 marker:text-amber-500/70">
                       <li>
-                        <strong>Google Gemini (1,500 free calls/day):</strong> Sign in to{' '}
-                        <a href="https://aistudio.google.com" target="_blank" rel="noopener noreferrer" className="underline hover:text-white font-bold inline-flex items-center gap-0.5">Google AI Studio <ExternalLink className="w-2.5 h-2.5" /></a>, click "Get API Key", then paste the value into <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">GEMINI_API_KEY=&lt;your-key&gt;</code> in your <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">.env</code> file.
+                        <strong>Ollama (recommended):</strong> install from{' '}
+                        <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer" className="underline hover:text-white font-bold inline-flex items-center gap-0.5">ollama.com <ExternalLink className="w-2.5 h-2.5" /></a>, then run{' '}
+                        <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">ollama serve</code> and{' '}
+                        <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">ollama pull llama3.1</code>. Set{' '}
+                        <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">LOCAL_LLM_URL=http://localhost:11434</code> and{' '}
+                        <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">LOCAL_LLM_MODEL=llama3.1</code>.
                       </li>
                       <li>
-                        <strong>Groq (Free &amp; extremely fast):</strong> Sign in to{' '}
-                        <a href="https://console.groq.com" target="_blank" rel="noopener noreferrer" className="underline hover:text-white font-bold inline-flex items-center gap-0.5">Groq Console <ExternalLink className="w-2.5 h-2.5" /></a>, generate a key, then paste the value into <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">GROQ_API_KEY=&lt;your-key&gt;</code>.
+                        <strong>LM Studio:</strong> download from{' '}
+                        <a href="https://lmstudio.ai" target="_blank" rel="noopener noreferrer" className="underline hover:text-white font-bold inline-flex items-center gap-0.5">lmstudio.ai <ExternalLink className="w-2.5 h-2.5" /></a>, load any model that supports JSON mode, enable the local server in the <em>Developer</em> tab, then set{' '}
+                        <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">LOCAL_LLM_URL=http://localhost:1234/v1</code> and{' '}
+                        <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">LOCAL_LLM_MODEL=&lt;the-model-name&gt;</code>.
                       </li>
                     </ol>
                     <div className="italic text-amber-300/90">
-                      The system will automatically try OpenRouter, and fall back to Groq then Gemini if rate limits are exceeded.
+                      The model must support JSON output mode (<code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">response_format: json_object</code>). Recommended: <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">llama3.1</code>, <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">qwen2.5</code>, or <code className="bg-amber-500/10 px-1 py-0.5 rounded text-amber-300 font-mono">mistral</code>.
                     </div>
                   </div>
                 )}
@@ -443,7 +416,6 @@ export default function App() {
               calls={calls}
               onAddNumber={handleAddNumber}
               onDeleteNumber={handleDeleteNumber}
-              onSimulateCall={handleSimulateCall}
               loading={false}
             />
           )}
@@ -463,7 +435,6 @@ export default function App() {
               onGenerateSite={handleGenerateSite}
               onSendTrialEmail={handleSendTrialEmail}
               onAutoSubscribe={handleAutoSubscribe}
-              onSimulateCall={handleSimulateCall}
               onRefreshData={fetchAllData}
             />
           )}

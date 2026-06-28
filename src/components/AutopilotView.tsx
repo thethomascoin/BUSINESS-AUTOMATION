@@ -40,6 +40,7 @@ interface ServerStatus {
   backend: string;
   intervalMs: number;
   lastCycle: ServerCycleResult | null;
+  isCycleRunning: boolean;
   nextRunEstimateMs: number | null;
   uptimeMs: number;
   startedAt: string;
@@ -59,7 +60,6 @@ interface AutopilotViewProps {
   onGenerateSite: (targetId: string, trackingNumberId: string) => Promise<any>;
   onSendTrialEmail: (prospectId: string, siteUrl: string, niche: string, city: string) => Promise<any>;
   onAutoSubscribe: (prospectId: string, targetId?: string, siteId?: string) => Promise<any>;
-  onSimulateCall: (trackingNumberId: string, callerNumber?: string, callerLocation?: string, status?: CallLog['status']) => Promise<void>;
   onRefreshData: () => Promise<void>;
 }
 
@@ -95,7 +95,6 @@ export default function AutopilotView({
   onGenerateSite,
   onSendTrialEmail,
   onAutoSubscribe,
-  onSimulateCall,
   onRefreshData,
 }: AutopilotViewProps) {
   // ----------------------------------------------------------------
@@ -112,6 +111,7 @@ export default function AutopilotView({
   const isAutopilotOn = serverStatus?.isAutopilotOn ?? false;
   const isAutoPitchOn = serverStatus?.isAutoPitchOn ?? true;
   const isAutoSubscribeOn = serverStatus?.isAutoSubscribeOn ?? true;
+  const isServerCycleRunning = serverStatus?.isCycleRunning ?? false;
 
   // Optimistic UI: keep the toggle visually responsive between the click
   // and the server status round-trip. Server is the source of truth.
@@ -202,28 +202,9 @@ export default function AutopilotView({
   };
 
   // Logs (rendered by the existing terminal-style pane). Mirrors the
-  // server's most recent cycle output. We seed with a static boot
-  // banner on first paint so the pane never looks empty.
-  const [logs, setLogs] = useState<LogEntry[]>(() => [
-    {
-      id: 'init-1',
-      timestamp: new Date(Date.now() - 3600000).toLocaleTimeString(),
-      message: '🤖 AI Rank & Rent Agent Autopilot Core Engine v2.5 (server-side) initialized.',
-      type: 'info',
-    },
-    {
-      id: 'init-2',
-      timestamp: new Date(Date.now() - 3000000).toLocaleTimeString(),
-      message: '📡 Connecting to Google Search grounded scraping services... Connected.',
-      type: 'info',
-    },
-    {
-      id: 'init-3',
-      timestamp: new Date(Date.now() - 2000000).toLocaleTimeString(),
-      message: `💼 Connected to local DB: ${targets.length} targets, ${prospects.length} prospects, ${numbers.length} phone lines detected.`,
-      type: 'success',
-    },
-  ]);
+  // server's most recent cycle output. Starts empty — the pane fills
+  // in as the server's status poll returns real cycle results.
+  const [logs, setLogs] = useState<LogEntry[]>([]);
 
   // Replace the static seed with the server's most recent cycle logs
   // as soon as they arrive.
@@ -388,11 +369,11 @@ export default function AutopilotView({
   const trackerRetainerMRR = trackerCount * 49;
   const totalMRR = rentedMRR + trialMRR + trackerRetainerMRR;
 
-  // Lifetime Cumulative Earnings
+  // Lifetime Cumulative Earnings — pure sum of real revenue, no faked baseline.
   const callLeadRevenue = completedCallsCount * 5.00;
   const cumulativeRent = rentedCount * 900;
   const cumulativeTrials = trialCount * 300;
-  const lifetimeEarnings = callLeadRevenue + cumulativeRent + cumulativeTrials + 250;
+  const lifetimeEarnings = callLeadRevenue + cumulativeRent + cumulativeTrials;
 
   // Tie "INTERVAL" badge to the actual server config (default 12s on
   // long-lived hosts, the cron schedule on Vercel).
@@ -654,8 +635,9 @@ export default function AutopilotView({
             <div className="flex items-center gap-2 animate-pulse truncate">
               <span className="h-1.5 w-1.5 rounded-full bg-blue-400" />
               <span className="truncate italic text-slate-300">
-                {lastServerSummary || 'Waiting for next server cycle...'}
-              </span>
+                {lastServerSummary
+                  || (isServerCycleRunning ? '⚡ Cycle in progress…' : 'Waiting for next server cycle...')
+                }</span>
             </div>
           </div>
         </div>
@@ -998,7 +980,7 @@ export default function AutopilotView({
                     </span>
                   </div>
                   <pre className="text-[11px] text-slate-300 whitespace-pre-wrap font-mono leading-relaxed">{n.message}</pre>
-                  {(n.metadata?.stripeInvoiceUrl || (n.metadata?.mode === 'mock' && n.metadata?.stripeInvoiceId) || n.metadata?.stripeChargeId) && (
+                  {(n.metadata?.stripeInvoiceUrl || n.metadata?.stripeChargeId) && (
                     <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] font-mono">
                       {n.metadata?.stripeInvoiceUrl ? (
                         <a
@@ -1009,8 +991,6 @@ export default function AutopilotView({
                         >
                           <ExternalLink className="w-3 h-3" /> Open hosted invoice
                         </a>
-                      ) : n.metadata?.mode === 'mock' ? (
-                        <span className="text-slate-500">(mock invoice id: {String(n.metadata?.stripeInvoiceId || '')})</span>
                       ) : null}
                       {n.metadata?.stripeChargeId && (
                         <span className="text-orange-300/80 flex items-center gap-1">

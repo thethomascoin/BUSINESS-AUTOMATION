@@ -1,13 +1,12 @@
 import React, { useState } from 'react';
 import { TrackingNumber, CallLog } from '../types';
-import { PhoneCall, Play, PlusCircle, Check, Copy, Phone, User, Clock, CheckCircle2, AlertCircle, Trash2, Volume2 } from 'lucide-react';
+import { PhoneCall, PlusCircle, Phone, User, Clock, CheckCircle2, AlertCircle, Trash2, Volume2 } from 'lucide-react';
 
 interface CallsViewProps {
   numbers: TrackingNumber[];
   calls: CallLog[];
   onAddNumber: (num: Omit<TrackingNumber, 'id' | 'createdAt' | 'isActive'>) => Promise<any>;
   onDeleteNumber: (id: string) => Promise<void>;
-  onSimulateCall: (trackingNumberId: string, callerNumber?: string, callerLocation?: string, status?: CallLog['status']) => Promise<void>;
   loading: boolean;
 }
 
@@ -16,7 +15,6 @@ export default function CallsView({
   calls,
   onAddNumber,
   onDeleteNumber,
-  onSimulateCall,
   loading
 }: CallsViewProps) {
   const [phoneNumber, setPhoneNumber] = useState('');
@@ -25,19 +23,7 @@ export default function CallsView({
   const [whisperMessage, setWhisperMessage] = useState('Call from Robert\'s leads.');
   const [recordCalls, setRecordCalls] = useState(true);
 
-  // Simulation inputs
-  const [selectedNumId, setSelectedNumId] = useState('');
-  const [simCallerNumber, setSimCallerNumber] = useState('');
-  const [simCallerLocation, setSimCallerLocation] = useState('');
-  const [simStatus, setSimStatus] = useState<CallLog['status']>('completed');
-
   const [activeRecordingUrl, setActiveRecordingUrl] = useState<string | null>(null);
-
-  React.useEffect(() => {
-    if (numbers.length > 0 && !selectedNumId) {
-      setSelectedNumId(numbers[0].id);
-    }
-  }, [numbers, selectedNumId]);
 
   const handleCreateNumber = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,14 +39,6 @@ export default function CallsView({
     setFriendlyName('');
     setForwardTo('');
     setWhisperMessage("Call from Robert's leads.");
-  };
-
-  const handleSimulate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedNumId) return;
-    await onSimulateCall(selectedNumId, simCallerNumber || undefined, simCallerLocation || undefined, simStatus);
-    setSimCallerNumber('');
-    setSimCallerLocation('');
   };
 
   return (
@@ -150,79 +128,6 @@ export default function CallsView({
           </form>
         </div>
 
-        {/* Call Simulator Tool */}
-        <div className="bg-white/5 rounded-2xl border border-white/10 p-6 shadow-xl">
-          <h2 className="text-xs font-bold text-white uppercase tracking-wider mb-2">Simulate Tracking Forwarder Call</h2>
-          <p className="text-xs text-slate-400 mb-4">Simulate incoming local consumer calls routed through our provisioned lines to trigger forwarding events.</p>
-
-          <form onSubmit={handleSimulate} className="space-y-4">
-            <div>
-              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">Target Phone Line</label>
-              <select
-                value={selectedNumId}
-                onChange={(e) => setSelectedNumId(e.target.value)}
-                className="w-full bg-[#111] border border-white/10 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 text-white"
-                required
-              >
-                <option value="" disabled className="text-slate-600">Select Forwarder Line</option>
-                {numbers.map(n => (
-                  <option key={n.id} value={n.id} className="bg-[#111] text-white">{n.friendlyName} ({n.phoneNumber})</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">Consumer Phone</label>
-              <input
-                type="text"
-                value={simCallerNumber}
-                onChange={(e) => setSimCallerNumber(e.target.value)}
-                placeholder="e.g. +1 (469) 674-9000"
-                className="w-full bg-[#111] border border-white/10 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30 text-white placeholder-slate-650"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">Consumer Location</label>
-              <input
-                type="text"
-                value={simCallerLocation}
-                onChange={(e) => setSimCallerLocation(e.target.value)}
-                placeholder="e.g. Dallas, TX"
-                className="w-full bg-[#111] border border-white/10 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30 text-white placeholder-slate-655"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">Call Outcome Status</label>
-              <div className="grid grid-cols-2 gap-2">
-                {(['completed', 'no-answer'] as const).map((status) => (
-                  <button
-                    key={status}
-                    type="button"
-                    onClick={() => setSimStatus(status)}
-                    className={`px-3 py-2 rounded-xl text-xs font-bold border transition ${
-                      simStatus === status
-                        ? 'bg-blue-600 text-white border-blue-500 shadow-md'
-                        : 'bg-white/5 text-slate-300 border-white/10 hover:border-white/25 hover:bg-white/10'
-                    }`}
-                  >
-                    {status === 'completed' ? 'Answered' : 'Missed Call'}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={numbers.length === 0}
-              className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-3.5 rounded-xl transition shadow-lg shadow-blue-900/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              <Play className="w-4 h-4 text-white animate-pulse" />
-              Route Consumer Call
-            </button>
-          </form>
-        </div>
       </div>
 
       {/* Active Forwarding Numbers List & Call History Logs */}

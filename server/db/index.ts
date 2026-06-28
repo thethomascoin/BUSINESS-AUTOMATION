@@ -249,21 +249,42 @@ export function isBackendInitialized(): boolean {
  * merged copy of the DB; whatever it returns is bubbled back to the
  * caller; the modified DB is then written back in a single SET/POST.
  *
- * NOTE on concurrency: this does NOT use WATCH/MULTI/EXEC (Upstash REST)
- * or file locking (JSON backend). For the current traffic profile
- * (one cron tick + occasional webhook per minute, single tenant), the
- * race window is sub-100ms and the risk of a clobbered write is very
- * low. If we ever scale to multiple concurrent writers, the
- * recommendation is to introduce a monotonic version counter in the
- * DB and use a Lua script on Upstash (or a write-lock file for the
- * JSON backend) to perform a compare-and-swap.
+ * Concurrency: mutate() calls are serialised through an in-memory queue
+ * so two writers (e.g. the autopilot cycle saving a prospect and the
+ * toggle endpoint saving settings) can never interleave their
+ * read→modify→write passes and clobber each other. In serverless
+ * deployments where multiple function instances may run concurrently
+ * this queue only serialises within a single instance; for cross-
+ * instance safety you would need a DB-level compare-and-swap (Upstash
+ * Lua script) or a distributed lock.
  */
+let _mutateQueue: Promise<void> = Promise.resolve();
+
 export async function mutate<T = void>(fn: (db: DbSchema) => T | Promise<T>): Promise<T> {
-  const backend = getBackend();
-  const current = await backend.read();
-  const result = await fn(current);
-  await backend.write(current);
-  return result;
+  // Capture the current tail of the queue so we chain after any in-flight
+  // mutate. This turns concurrent mutate() calls into a sequential chain
+  // without blocking the event loop.
+  let resolve: (value: T) => void;
+  let reject: (reason: any) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+
+  const prev = _mutateQueue;
+  _mutateQueue = _mutateQueue
+    .then(async () => {
+      const backend = getBackend();
+      const current = await backend.read();
+      const result = await fn(current);
+      await backend.write(current);
+      return result;
+    })
+    .then(
+      (result) => { resolve!(result as T); },
+      (err) => { reject!(err); },
+    );
+
+  // Wait on prev so THIS call doesn't return until its turn completes.
+  await prev;
+  return promise;
 }
 
 export async function getTargets() {

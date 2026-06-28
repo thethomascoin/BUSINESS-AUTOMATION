@@ -23,6 +23,10 @@ export interface NicheCityTarget {
   competitors: CompetitorData[];
   keywords: KeywordMetric[];
   gmbScore: number; // Google Business Profile score (0-100)
+  /** ISO timestamp of the most recent successful scrape. Drives the
+   *  autopilot's 24h re-scrape priority queue (P2). Optional for backward
+   *  compat with DB rows written before this field was added. */
+  lastScrapedAt?: string;
   createdAt: string;
 }
 
@@ -63,7 +67,7 @@ export interface ScrapedLead {
   subscriptionNextDueDate?: string; // ISO date when next invoice is due
   subscriptionStartDate?: string; // ISO date of first invoice creation
   subscriptionLastPaidAt?: string; // ISO timestamp of most recent successful payment
-  subscriptionMode?: 'live' | 'mock'; // Distinguishes simulated vs real Stripe
+  subscriptionMode?: 'live'; // Always live — the app no longer supports mock Stripe mode.
   createdAt: string;
 }
 

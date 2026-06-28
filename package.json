@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "tunnel": "node scripts/tunnel.js",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist server.js",
@@ -22,6 +23,7 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "stripe": "^22.3.0",
+    "tmux": "^1.0.0",
     "twilio": "^6.0.2",
     "vite": "^6.2.3"
   },
